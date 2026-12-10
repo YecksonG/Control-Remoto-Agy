@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import (
     Depends,
     FastAPI,
@@ -22,8 +25,26 @@ from app.auth import (
     verify_pin,
 )
 from app.config import get_settings
+from app.runner.job_manager import JobManager
+from app.runner.router import router as runner_router
 
-app = FastAPI(title="Mewtwo Control Remoto V2")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Initialize shared `JobManager` and shut it down cleanly on exit."""
+    if not isinstance(getattr(app.state, "job_manager", None), JobManager):
+        settings = get_settings()
+        app.state.job_manager = JobManager(base_dir=settings.base_dir)
+    try:
+        yield
+    finally:
+        manager = getattr(app.state, "job_manager", None)
+        if isinstance(manager, JobManager):
+            await manager.shutdown()
+
+
+app = FastAPI(title="Mewtwo Control Remoto V2", lifespan=lifespan)
+app.include_router(runner_router)
 
 
 class LoginRequest(BaseModel):

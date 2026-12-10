@@ -839,3 +839,439 @@ async def test_manager_reaps_subprocess_on_unexpected_exception_in_run_job(
             break
         await asyncio.sleep(0.05)
     assert not _is_pid_alive(child_pid)
+
+
+def _setup_api_manager(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mode: str = "echo_args",
+) -> tuple[JobManager, str]:
+    from app.auth import create_session_token, hash_pin
+    from app.main import app
+
+    monkeypatch.setenv("MEWTWO_ENV_FILE", str(tmp_path / "nonexistent.env"))
+    monkeypatch.setenv("MEWTWO_BASE_DIR", str(tmp_path))
+    salt = "testsalt1234"
+    secret = "test-session-secret-0123456789abcdef"
+    monkeypatch.setenv("MEWTWO_PIN_HASH", hash_pin("123456", salt, iterations=10_000))
+    monkeypatch.setenv("MEWTWO_PIN_SALT", salt)
+    monkeypatch.setenv("MEWTWO_SESSION_SECRET", secret)
+    monkeypatch.setenv("FAKE_AGY_MODE", mode)
+
+    fake_agy = _write_fake_agy(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir(exist_ok=True)
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+    app.state.job_manager = manager
+    token = create_session_token(secret)
+    return manager, token
+
+
+def test_api_jobs_auth_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    _setup_api_manager(tmp_path, monkeypatch)
+    try:
+        with TestClient(app) as client:
+            assert client.post("/api/jobs", json={"prompt": "hola", "workspace": "ws"}).status_code == 401
+            assert client.get("/api/jobs").status_code == 401
+            assert client.get("/api/jobs/nonexistent").status_code == 401
+            assert client.post("/api/jobs/nonexistent/cancel").status_code == 401
+            assert client.get("/api/projects").status_code == 401
+
+            with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect(
+                "/ws/jobs/nonexistent"
+            ):
+                pass
+            assert exc_info.value.code == 1008
+
+            client.cookies.set(SESSION_COOKIE_NAME, "invalid.token")
+            assert client.get("/api/jobs").status_code == 401
+            with pytest.raises(WebSocketDisconnect) as exc_info_invalid, client.websocket_connect(
+                "/ws/jobs/nonexistent"
+            ):
+                pass
+            assert exc_info_invalid.value.code == 1008
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_jobs_create_list_get_and_ws_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    _, token = _setup_api_manager(tmp_path, monkeypatch, mode="echo_args")
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+
+            resp = client.post(
+                "/api/jobs",
+                json={"prompt": "hola mundo", "workspace": "ws", "model": "gemini-4-hydrogen", "effort": "high"},
+            )
+            assert resp.status_code == 201
+            job = resp.json()
+            job_id = job["job_id"]
+            assert job["status"] in ("running", "completed")
+
+            listed = client.get("/api/jobs")
+            assert listed.status_code == 200
+            assert any(item["job_id"] == job_id for item in listed.json())
+
+            fetched = client.get(f"/api/jobs/{job_id}")
+            assert fetched.status_code == 200
+            assert fetched.json()["job_id"] == job_id
+
+            assert client.get("/api/jobs/unknown-job-id").status_code == 404
+
+            events: list[dict[str, object]] = []
+            with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+                ws.send_json({"type": "ping"})
+                got_pong = False
+                while True:
+                    try:
+                        raw = ws.receive_text()
+                    except WebSocketDisconnect:
+                        break
+                    msg = json.loads(raw)
+                    if msg.get("type") == "pong":
+                        got_pong = True
+                        continue
+                    events.append(msg)
+                assert got_pong
+
+            seqs = [ev["seq"] for ev in events]
+            assert seqs == list(range(1, len(events) + 1))
+            assert any(ev.get("event") == "result" and ev.get("response") == "ok" for ev in events)
+            assert events[-1]["event"] == "status"
+            assert events[-1]["status"] == "completed"
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_ws_disconnect_and_reconnect_with_last_seq_no_duplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    _, token = _setup_api_manager(tmp_path, monkeypatch, mode="slow_stream")
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+            resp = client.post("/api/jobs", json={"prompt": "lento", "workspace": "ws"})
+            assert resp.status_code == 201
+            job_id = resp.json()["job_id"]
+
+            seen: list[dict[str, object]] = []
+            with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+                while len(seen) < 3:
+                    seen.append(json.loads(ws.receive_text()))
+
+            last_seen_seq = int(seen[-1]["seq"])  # type: ignore[arg-type]
+
+            # Wait for decoupled job to finish while WebSocket is disconnected
+            deadline = time.monotonic() + 5.0
+            final_status = None
+            while time.monotonic() < deadline:
+                status_resp = client.get(f"/api/jobs/{job_id}")
+                assert status_resp.status_code == 200
+                final_status = status_resp.json()["status"]
+                if final_status == "completed":
+                    break
+                time.sleep(0.05)
+            assert final_status == "completed"
+
+            # Reconnect with ?last_seq=N and verify exact remaining events without duplicates
+            replayed: list[dict[str, object]] = []
+            with client.websocket_connect(f"/ws/jobs/{job_id}?last_seq={last_seen_seq}") as ws2:
+                while True:
+                    try:
+                        replayed.append(json.loads(ws2.receive_text()))
+                    except WebSocketDisconnect:
+                        break
+
+            combined = seen + replayed
+            assert [ev["seq"] for ev in combined] == list(range(1, len(combined) + 1))
+            assert all(int(ev["seq"]) > last_seen_seq for ev in replayed)  # type: ignore[arg-type]
+            assert any(ev.get("text_delta") == "part2" for ev in replayed)
+            assert any(ev.get("event") == "result" and ev.get("response") == "part1part2" for ev in replayed)
+            assert replayed[-1]["event"] == "status"
+            assert replayed[-1]["status"] == "completed"
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_jobs_cancel_via_http_and_ws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    pid_file_http = tmp_path / "http_child.pid"
+    _, token = _setup_api_manager(tmp_path, monkeypatch, mode="spawn_child_and_wait")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file_http))
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+
+            # 1) HTTP POST /api/jobs/{job_id}/cancel
+            resp = client.post("/api/jobs", json={"prompt": "wait http", "workspace": "ws"})
+            assert resp.status_code == 201
+            job_id_http = resp.json()["job_id"]
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pid_file_http.exists():
+                time.sleep(0.05)
+            assert pid_file_http.exists()
+            child_pid_http = int(pid_file_http.read_text(encoding="utf-8").strip())
+            assert _is_pid_alive(child_pid_http)
+
+            cancel_resp = client.post(f"/api/jobs/{job_id_http}/cancel")
+            assert cancel_resp.status_code == 200
+            assert cancel_resp.json()["status"] == "cancelled"
+
+            for _ in range(20):
+                if not _is_pid_alive(child_pid_http):
+                    break
+                time.sleep(0.05)
+            assert not _is_pid_alive(child_pid_http)
+            assert client.post("/api/jobs/missing-id/cancel").status_code == 404
+
+            # 2) WS {"action": "cancel"}
+            pid_file_ws = tmp_path / "ws_child.pid"
+            monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file_ws))
+            resp2 = client.post("/api/jobs", json={"prompt": "wait ws", "workspace": "ws"})
+            assert resp2.status_code == 201
+            job_id_ws = resp2.json()["job_id"]
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pid_file_ws.exists():
+                time.sleep(0.05)
+            assert pid_file_ws.exists()
+            child_pid_ws = int(pid_file_ws.read_text(encoding="utf-8").strip())
+            assert _is_pid_alive(child_pid_ws)
+
+            ws_events: list[dict[str, object]] = []
+            with client.websocket_connect(f"/ws/jobs/{job_id_ws}") as ws:
+                ws.send_json({"action": "cancel"})
+                while True:
+                    try:
+                        ws_events.append(json.loads(ws.receive_text()))
+                    except WebSocketDisconnect:
+                        break
+
+            assert any(ev.get("event") == "status" and ev.get("status") == "cancelled" for ev in ws_events)
+            assert client.get(f"/api/jobs/{job_id_ws}").json()["status"] == "cancelled"
+            for _ in range(20):
+                if not _is_pid_alive(child_pid_ws):
+                    break
+                time.sleep(0.05)
+            assert not _is_pid_alive(child_pid_ws)
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_jobs_conflict_409_and_workspace_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    manager, token = _setup_api_manager(tmp_path, monkeypatch, mode="slow_stream")
+    lock_path = manager.presence_dir / "conv-locked.lock"
+    locker = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, sys, time; "
+                "f = open(sys.argv[1], 'w'); "
+                "fcntl.flock(f, fcntl.LOCK_EX); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(30)"
+            ),
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert locker.stdout is not None
+        ready = locker.stdout.readline()
+        assert b"LOCKED" in ready
+
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+
+            # GhosttyLockError -> 409
+            r_lock = client.post(
+                "/api/jobs",
+                json={"prompt": "locked", "workspace": "ws", "conversation_id": "conv-locked"},
+            )
+            assert r_lock.status_code == 409
+
+            # ConversationBusyError -> 409
+            r1 = client.post(
+                "/api/jobs",
+                json={"prompt": "first", "workspace": "ws", "conversation_id": "conv-busy-api"},
+            )
+            assert r1.status_code == 201
+            r2 = client.post(
+                "/api/jobs",
+                json={"prompt": "second", "workspace": "ws", "conversation_id": "conv-busy-api"},
+            )
+            assert r2.status_code == 409
+            client.post(f"/api/jobs/{r1.json()['job_id']}/cancel")
+
+            # Workspace escape -> 403
+            r_escape = client.post(
+                "/api/jobs",
+                json={"prompt": "escape", "workspace": "../../etc"},
+            )
+            assert r_escape.status_code == 403
+
+            # Missing workspace directory -> 400
+            r_missing = client.post(
+                "/api/jobs",
+                json={"prompt": "missing", "workspace": "no-such-dir"},
+            )
+            assert r_missing.status_code == 400
+
+            # Invalid model/effort combination -> 422
+            r_bad_model = client.post(
+                "/api/jobs",
+                json={
+                    "prompt": "bad model",
+                    "workspace": "ws",
+                    "model": "gemini-4-neon-low",
+                    "effort": "high",
+                },
+            )
+            assert r_bad_model.status_code == 422
+    finally:
+        locker.terminate()
+        locker.wait(timeout=5)
+        app.state.job_manager = None
+
+
+def test_api_projects_lists_non_hidden_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    _, token = _setup_api_manager(tmp_path, monkeypatch)
+    (tmp_path / "proj-alpha").mkdir()
+    (tmp_path / "proj-beta").mkdir()
+    (tmp_path / ".hidden-secret").mkdir()
+    (tmp_path / "plain-file.txt").write_text("x", encoding="utf-8")
+
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+            resp = client.get("/api/projects")
+            assert resp.status_code == 200
+            data = resp.json()
+            names = [item["name"] for item in data["projects"]]
+            paths = [item["path"] for item in data["projects"]]
+
+            assert "proj-alpha" in names
+            assert "proj-beta" in names
+            assert ".hidden-secret" not in names
+            assert "plain-file.txt" not in names
+            assert all(not name.startswith(".") for name in names)
+            assert str((tmp_path / "proj-alpha").resolve()) in paths
+            assert str((tmp_path / "proj-beta").resolve()) in paths
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_ws_disk_only_replay_and_unknown_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    manager, token = _setup_api_manager(tmp_path, monkeypatch, mode="echo_args")
+    persisted_id = "diskjob123"
+    jsonl_path = manager.state_dir / f"{persisted_id}.jsonl"
+    jsonl_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"seq": 1, "job_id": persisted_id, "event": "status", "status": "running", "timestamp": 1.0}),
+                json.dumps({"seq": 2, "job_id": persisted_id, "event": "init", "conversation_id": "c1", "timestamp": 2.0}),
+                json.dumps({"seq": 3, "job_id": persisted_id, "event": "status", "status": "completed", "timestamp": 3.0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+
+            # Unknown job_id rejects with 1008
+            with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect(
+                "/ws/jobs/does-not-exist"
+            ):
+                pass
+            assert exc_info.value.code == 1008
+
+            # Disk-only job replays seq > last_seq and closes cleanly
+            replayed: list[dict[str, object]] = []
+            with client.websocket_connect(f"/ws/jobs/{persisted_id}?last_seq=1") as ws:
+                while True:
+                    try:
+                        replayed.append(json.loads(ws.receive_text()))
+                    except WebSocketDisconnect:
+                        break
+
+            assert [ev["seq"] for ev in replayed] == [2, 3]
+            assert replayed[-1]["status"] == "completed"
+    finally:
+        app.state.job_manager = None

@@ -371,3 +371,13 @@ class JobManager:
         if record.task is not None:
             await record.task
         return record.info.model_copy()
+
+    async def shutdown(self) -> None:
+        """Cancel active jobs and wait for background reaper tasks on server shutdown."""
+        for job_id, record in list(self._jobs.items()):
+            if record.info.status not in TERMINAL_STATUSES:
+                with contextlib.suppress(Exception):
+                    await self.cancel_job(job_id)
+
+        if self._background_tasks:
+            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
