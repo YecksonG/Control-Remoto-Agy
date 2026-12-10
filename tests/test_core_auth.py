@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,8 @@ def test_config_defaults_and_env_file_loading(
     env_file.write_text(
         "# comment\n"
         "MEWTWO_PORT=7699\n"
+        'MEWTWO_HOST="127.0.0.1"\n'
+        "MEWTWO_QUOTED_INNER='\"kept\"'\n"
         f"MEWTWO_BASE_DIR={tmp_path}\n",
         encoding="utf-8",
     )
@@ -106,11 +109,13 @@ def test_config_defaults_and_env_file_loading(
     monkeypatch.delenv("MEWTWO_HOST", raising=False)
     monkeypatch.delenv("MEWTWO_PORT", raising=False)
     monkeypatch.delenv("MEWTWO_BASE_DIR", raising=False)
+    monkeypatch.delenv("MEWTWO_QUOTED_INNER", raising=False)
 
     settings = get_settings()
     assert settings.host == "127.0.0.1"
     assert settings.port == 7699
     assert settings.base_dir == tmp_path.resolve()
+    assert os.environ["MEWTWO_QUOTED_INNER"] == '"kept"'
 
     # Explicit env var must take precedence over env file
     monkeypatch.setenv("MEWTWO_PORT", "7682")
