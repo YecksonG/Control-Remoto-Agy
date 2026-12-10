@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Control Remoto Agy</title>
+    <style>
+        /* Estilos inspirados en interfaces móviles modernas y oscuras (tipo WhatsApp/iOS) */
+        body { 
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; 
+            background: #121212; 
+            color: #ffffff; 
+            margin: 0; 
+            padding: 15px; 
+            -webkit-tap-highlight-color: transparent; /* Quita el recuadro azul al tocar en móviles */
+        }
+        .header {
+            text-align: center;
+            padding: 10px 0 25px 0;
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #00e5ff;
+        }
+        .card { 
+            background: #1e1e1e; 
+            border-radius: 16px; 
+            padding: 18px; 
+            margin-bottom: 20px; 
+            box-shadow: 0 4px 12px rgba(0,0,0,0.5); 
+        }
+        .title { 
+            font-size: 0.9rem; 
+            font-weight: 600; 
+            margin-bottom: 12px; 
+            color: #aaaaaa; 
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+        .message-block { 
+            background: #2c2c2e; 
+            padding: 16px; 
+            border-radius: 12px; 
+            font-size: 1.05rem; 
+            line-height: 1.5; 
+            margin-bottom: 15px; 
+            word-wrap: break-word; 
+            color: #e5e5ea;
+        }
+        .action-btn { 
+            background: #00e5ff; 
+            color: #000; 
+            border: none; 
+            padding: 14px 20px; 
+            border-radius: 12px; 
+            font-weight: bold; 
+            width: 100%; 
+            cursor: pointer; 
+            font-size: 1rem; 
+            display: flex; 
+            justify-content: center; 
+            align-items: center; 
+            gap: 10px;
+            transition: background 0.2s;
+        }
+        .action-btn:active { 
+            background: #00b3cc; 
+            transform: scale(0.98);
+        }
+        .action-btn.success { 
+            background: #34c759; 
+            color: white; 
+        }
+        
+        /* Iconos SVG */
+        .icon { width: 22px; height: 22px; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        🖥️ Control Remoto
+    </div>
+
+    <!-- Módulo de Portapapeles Inteligente -->
+    <div class="card">
+        <div class="title">Mensaje de la PC (Portapapeles)</div>
+        <div class="message-block" id="textToCopy">
+            ¡Hola! Sé lo molesto que es intentar seleccionar texto en el iPhone arrastrando el dedo. 
+            Hemos integrado esta función para que con un solo botón puedas copiar cualquier mensaje o texto directamente de la PC a tu teléfono.
+        </div>
+        <button class="action-btn" id="copyBtn" onclick="copyText()">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span>Copiar Bloque de Texto</span>
+        </button>
+    </div>
+
+    <script>
+        function copyText() {
+            const text = document.getElementById('textToCopy').innerText;
+            const btn = document.getElementById('copyBtn');
+            const span = btn.querySelector('span');
+            const originalText = span.innerText;
+            
+            // API Moderna del portapapeles
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(text).then(() => {
+                    btn.classList.add('success');
+                    span.innerText = '¡Copiado con éxito!';
+                    setTimeout(() => {
+                        btn.classList.remove('success');
+                        span.innerText = originalText;
+                    }, 2000);
+                });
+            } else {
+                // Fallback para navegadores más antiguos o sin HTTPS
+                const textArea = document.createElement("textarea");
+                textArea.value = text;
+                document.body.appendChild(textArea);
+                textArea.select();
+                try {
+                    document.execCommand('copy');
+                    btn.classList.add('success');
+                    span.innerText = '¡Copiado!';
+                } catch (err) {
+                    alert('No se pudo copiar el texto');
+                }
+                document.body.removeChild(textArea);
+                setTimeout(() => {
+                    btn.classList.remove('success');
+                    span.innerText = originalText;
+                }, 2000);
+            }
+        }
+    </script>
+</body>
+</html>

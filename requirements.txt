@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+websockets
+pyautogui
+qrcode[pil]
+mss
+zeroconf
+pyngrok
