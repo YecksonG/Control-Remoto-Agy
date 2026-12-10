@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -818,3 +819,97 @@ async def test_terminate_process_group_skips_sigterm_when_already_reaped(
     await pty_terminal_mod._terminate_process_group(AlreadyReapedProc())  # type: ignore[arg-type]
     assert killpg_calls == [(424242, 0)]
     assert all(sig != signal.SIGTERM for _, sig in killpg_calls)
+
+
+def test_ws_terminal_kills_detached_pgid_child_when_leader_exits_first(
+    isolated_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 0.2)
+    tmp_path = isolated_env["tmp_path"]
+    assert isinstance(tmp_path, Path)
+    pid_file = tmp_path / "detached_child.pid"
+
+    client = _auth_client(str(isolated_env["token"]))
+    shell_pid: int | None = None
+    child_pid: int | None = None
+
+    with client.websocket_connect("/ws/terminal") as ws:
+        ws.send_json({"type": "input", "data": "echo SHELL_PID=$$\n"})
+        shell_pid = int(_recv_until_regex(ws, r"SHELL_PID=(\d+)").group(1))
+
+        ws.send_json({"type": "input", "data": "set +m\n"})
+        cmd = (
+            f"{sys.executable} -c "
+            '"import os, signal, time; '
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+            f"open({str(pid_file)!r}, 'w').write(f'{{os.getpid()}} {{os.getpgrp()}}'); "
+            'time.sleep(60)" >/dev/null 2>&1 </dev/null &\n'
+        )
+        ws.send_json({"type": "input", "data": cmd})
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.02)
+
+        parts = pid_file.read_text(encoding="utf-8").strip().split()
+        assert len(parts) == 2
+        child_pid, child_pgid = int(parts[0]), int(parts[1])
+        assert child_pgid == shell_pid
+        assert _is_pid_alive(child_pid)
+
+        # Leader closes its PTY fds and exits 0 before WS disconnects
+        ws.send_json({"type": "input", "data": "exit 0\n"})
+        with pytest.raises(WebSocketDisconnect):
+            for _ in range(100):
+                ws.receive_text()
+
+    assert shell_pid is not None
+    assert child_pid is not None
+    deadline = time.monotonic() + 2.0
+    while (_is_pid_alive(shell_pid) or _is_pid_alive(child_pid)) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.05)
+    assert not _is_pid_alive(shell_pid)
+    assert not _is_pid_alive(child_pid)
+
+
+@pytest.mark.anyio
+async def test_terminate_process_group_sends_sigkill_when_cancelled_mid_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 1.0)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        (
+            "import signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); "
+            "time.sleep(60)"
+        ),
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    line = await proc.stdout.readline()
+    assert line.strip() == b"ready"
+
+    term_task = asyncio.create_task(pty_terminal_mod._terminate_process_group(proc))
+    await asyncio.sleep(0.05)
+    term_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await term_task
+
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    assert proc.returncode == -signal.SIGKILL

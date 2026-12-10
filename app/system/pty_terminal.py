@@ -98,31 +98,37 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
         return
 
     sigkill_sent = False
-
-    if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.killpg(pgid, signal.SIGTERM)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
-        except TimeoutError:
+    try:
+        if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
-            sigkill_sent = True
-            with contextlib.suppress(TimeoutError, ProcessLookupError, OSError):
+                os.killpg(pgid, signal.SIGTERM)
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
-    else:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            await proc.wait()
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+                sigkill_sent = True
+                with contextlib.suppress(TimeoutError, ProcessLookupError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
+        else:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                await proc.wait()
 
-    if _pgid_exists(pgid):
-        if not sigkill_sent:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + TERMINATE_TIMEOUT
-            while _pgid_exists(pgid) and loop.time() < deadline:
-                await asyncio.sleep(0.02)
         if _pgid_exists(pgid):
+            if not sigkill_sent:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + TERMINATE_TIMEOUT
+                while _pgid_exists(pgid) and loop.time() < deadline:
+                    await asyncio.sleep(0.02)
+            if _pgid_exists(pgid):
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+                sigkill_sent = True
+    except BaseException:
+        if not sigkill_sent and (proc.returncode is None or _pgid_exists(pgid)):
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(pgid, signal.SIGKILL)
+        raise
 
 
 async def run_pty_websocket(
@@ -137,6 +143,7 @@ async def run_pty_websocket(
     await websocket.accept()
 
     master_fd, slave_fd = pty.openpty()
+    slave_fd_open = True
     proc: asyncio.subprocess.Process | None = None
     loop = asyncio.get_running_loop()
     reader_registered = False
@@ -169,8 +176,10 @@ async def run_pty_websocket(
                 preexec_fn=_setup_child_tty,
             )
         finally:
-            with contextlib.suppress(OSError):
-                os.close(slave_fd)
+            if slave_fd_open:
+                with contextlib.suppress(OSError):
+                    os.close(slave_fd)
+                slave_fd_open = False
 
         os.set_blocking(master_fd, False)
         output_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -290,6 +299,9 @@ async def run_pty_websocket(
             with contextlib.suppress(Exception):
                 await websocket.close()
     finally:
+        if slave_fd_open:
+            with contextlib.suppress(OSError):
+                os.close(slave_fd)
         if reader_registered:
             with contextlib.suppress(Exception):
                 loop.remove_reader(master_fd)
