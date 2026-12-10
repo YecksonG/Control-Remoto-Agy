@@ -516,3 +516,76 @@ async def test_default_service_runner_exec_and_timeout() -> None:
             [sys.executable, "-c", "import time; time.sleep(5)"],
             timeout=0.05,
         )
+
+
+def test_list_services_command_error_returns_502(
+    isolated_env: dict[str, object],
+) -> None:
+    async def timeout_runner(cmd: list[str]) -> tuple[int, str, str]:
+        raise ServiceCommandError(f"Timeout ejecutando {' '.join(cmd)}")
+
+    app.state.service_manager = ServiceManager(runner=timeout_runner)
+    client = _auth_client(str(isolated_env["token"]))
+    resp = client.get("/api/system/services")
+    assert resp.status_code == 502
+    assert "Timeout ejecutando" in resp.json()["detail"]
+
+
+def test_non_dotted_env_files_blocked_in_list_and_download(
+    isolated_env: dict[str, object],
+) -> None:
+    files_root = isolated_env["files_root"]
+    assert isinstance(files_root, Path)
+
+    (files_root / ".envrc").write_text("export FOO=bar", encoding="utf-8")
+    (files_root / ".env_backup").write_text("SECRET=1", encoding="utf-8")
+    (files_root / ".env-local").write_text("TOKEN=abc", encoding="utf-8")
+    env_dir = files_root / ".env_secrets"
+    env_dir.mkdir()
+    (env_dir / "note.txt").write_text("hidden", encoding="utf-8")
+
+    docs = files_root / "Docs"
+    docs.mkdir()
+    (docs / ".envrc").write_text("export BAZ=qux", encoding="utf-8")
+    (docs / ".env_backup").write_text("SECRET=2", encoding="utf-8")
+    (docs / "environment.txt").write_text("safe env doc", encoding="utf-8")
+
+    client = _auth_client(str(isolated_env["token"]))
+
+    root_entries = {
+        e["name"] for e in client.get("/api/files/list").json()["entries"]
+    }
+    assert ".envrc" not in root_entries
+    assert ".env_backup" not in root_entries
+    assert ".env-local" not in root_entries
+    assert ".env_secrets" not in root_entries
+    assert "Docs" in root_entries
+
+    docs_entries = {
+        e["name"]
+        for e in client.get("/api/files/list", params={"path": "Docs"}).json()[
+            "entries"
+        ]
+    }
+    assert docs_entries == {"environment.txt"}
+
+    assert (
+        client.get("/api/files/list", params={"path": ".env_secrets"}).status_code
+        == 403
+    )
+
+    for blocked in (
+        ".envrc",
+        ".env_backup",
+        ".env-local",
+        ".env_secrets/note.txt",
+        "Docs/.envrc",
+        "Docs/.env_backup",
+    ):
+        resp = client.get("/api/files/download", params={"path": blocked})
+        assert resp.status_code == 403, f"Expected 403 for {blocked}, got {resp.status_code}"
+
+    zip_resp = client.get("/api/files/download", params={"path": "Docs"})
+    assert zip_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+        assert zf.namelist() == ["environment.txt"]

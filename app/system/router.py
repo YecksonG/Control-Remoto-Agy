@@ -67,7 +67,13 @@ async def list_system_services(
     service_manager: Annotated[ServiceManager, Depends(get_service_manager)],
 ) -> dict[str, list[dict[str, Any]]]:
     """Return live status of allowlisted systemd services."""
-    services = await service_manager.list_services()
+    try:
+        services = await service_manager.list_services()
+    except ServiceCommandError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
     return {"services": services}
 
 

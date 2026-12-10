@@ -29,7 +29,7 @@ DENYLISTED_DIR_NAMES: frozenset[str] = frozenset({".ssh", ".gnupg"})
 
 def _is_env_filename(name: str) -> bool:
     lower = name.lower()
-    return lower == ".env" or lower.endswith(".env") or lower.startswith(".env.")
+    return lower.endswith(".env") or lower.startswith(".env")
 
 
 def _is_pin_hash_name(name: str) -> bool:
