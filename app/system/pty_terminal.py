@@ -289,7 +289,12 @@ async def run_pty_websocket(
         )
         for task in pending:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        if pending:
+            await asyncio.wait(pending)
+            for task in pending:
+                if not task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        task.exception()
 
         # Propagate unexpected exceptions only if needed; swallow normal disconnects
         for task in done:
@@ -312,12 +317,19 @@ async def run_pty_websocket(
             os.close(master_fd)
         with anyio.CancelScope(shield=True):
             try:
+                remaining = [
+                    t
+                    for t in (reader_task, writer_task)
+                    if t is not None and not t.done()
+                ]
+                for task in remaining:
+                    task.cancel()
+                if remaining:
+                    await asyncio.wait(remaining)
                 for task in (reader_task, writer_task):
-                    if task is not None and not task.done():
-                        task.cancel()
-                pending_tasks = [t for t in (reader_task, writer_task) if t is not None]
-                if pending_tasks:
-                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    if task is not None and task.done() and not task.cancelled():
+                        with contextlib.suppress(BaseException):
+                            task.exception()
             finally:
                 if proc is not None:
                     await _terminate_process_group(proc)
