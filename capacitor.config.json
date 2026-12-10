@@ -1,0 +1,13 @@
+{
+  "appId": "com.yg.mewtwo",
+  "appName": "Mewtwo",
+  "webDir": "static",
+  "server": {
+    "url": "https://dell.tail30b08d.ts.net",
+    "cleartext": false
+  },
+  "ios": {
+    "contentInset": "always",
+    "allowsLinkPreview": false
+  }
+}

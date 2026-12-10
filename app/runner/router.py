@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from app.auth import require_auth, require_ws_auth
 from app.config import get_settings
 from app.runner.agy_process import GhosttyLockError
+from app.runner.conversations import ConversationEntry, ConversationStore
 from app.runner.job_manager import ConversationBusyError, JobManager
 from app.runner.models import JobCreate, JobInfo, StreamEvent
 
@@ -38,6 +39,30 @@ class ProjectsResponse(BaseModel):
     """Response payload for `GET /api/projects`."""
 
     projects: list[ProjectItem]
+
+
+class ConversationsResponse(BaseModel):
+    """Response payload for `GET /api/conversations`."""
+
+    conversations: list[ConversationEntry]
+
+
+class ConversationUpsertRequest(BaseModel):
+    """Request payload for `PUT /api/conversations/{conversation_id}`."""
+
+    name: str
+    workspace: str | None = None
+
+
+def get_conversation_store(request: Request) -> ConversationStore:
+    state = getattr(request.app, "state", None)
+    store = getattr(state, "conversation_store", None) if state is not None else None
+    if isinstance(store, ConversationStore):
+        return store
+    store = ConversationStore()
+    if state is not None:
+        state.conversation_store = store
+    return store
 
 
 def create_default_job_manager() -> JobManager:
@@ -291,3 +316,33 @@ async def ws_job_stream(
                     await task
         if queue is not None:
             job_manager.unsubscribe(job_id, queue)
+
+
+@router.get("/api/conversations", response_model=ConversationsResponse)
+async def list_conversations(
+    _user: Annotated[str, Depends(require_auth)],
+    store: Annotated[ConversationStore, Depends(get_conversation_store)],
+) -> ConversationsResponse:
+    """List persisted mobile conversations ordered by most recently updated."""
+    return ConversationsResponse(conversations=store.list_conversations())
+
+
+@router.put("/api/conversations/{conversation_id}", response_model=ConversationEntry)
+async def upsert_conversation(
+    conversation_id: str,
+    payload: ConversationUpsertRequest,
+    _user: Annotated[str, Depends(require_auth)],
+    store: Annotated[ConversationStore, Depends(get_conversation_store)],
+) -> ConversationEntry:
+    """Create or rename a persisted mobile conversation."""
+    try:
+        return store.upsert(
+            conversation_id,
+            name=payload.name,
+            workspace=payload.workspace,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc

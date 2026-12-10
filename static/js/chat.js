@@ -3,12 +3,20 @@
 
   const MAX_RECONNECT_ATTEMPTS = 5;
 
+  let conversationHistory = [];
+
   const selectProject = document.getElementById("select-project");
   const selectModel = document.getElementById("select-model");
   const selectEffort = document.getElementById("select-effort");
   const toggleNotify = document.getElementById("toggle-notify");
   const convBadge = document.getElementById("conv-badge");
   const btnNewChat = document.getElementById("btn-new-chat");
+  const btnRenameChat = document.getElementById("btn-rename-chat");
+  const selectConversation = document.getElementById("select-conversation");
+  const btnToggleControls = document.getElementById("btn-toggle-controls");
+  const btnCloseControls = document.getElementById("btn-close-controls");
+  const chatControlsBody = document.getElementById("chat-controls-body");
+  const controlsSummaryMeta = document.getElementById("controls-summary-meta");
   const chatMessages = document.getElementById("chat-messages");
   const chatEmptyState = document.getElementById("chat-empty-state");
   const chatForm = document.getElementById("chat-form");
@@ -38,13 +46,131 @@
     }
   }
 
+  async function loadConversationsFromServer() {
+    try {
+      const res = await window.MewtwoAPI.apiFetch("/api/conversations", {
+        method: "GET",
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.conversations)) {
+        conversationHistory = data.conversations.map((c) => ({
+          id: c.id,
+          name: c.name,
+          project: c.workspace || ".",
+          updatedAt: c.updated_at || Date.now(),
+        }));
+        renderConversationSelect();
+        if (convBadge) {
+          convBadge.textContent = getConversationLabel(currentConversationId);
+        }
+      }
+    } catch (_) {
+      // Ignore network errors on background history load
+    }
+  }
+
+  async function saveConversationToServer(convId, name) {
+    try {
+      await window.MewtwoAPI.apiFetch(
+        `/api/conversations/${encodeURIComponent(convId)}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            workspace: selectProject ? selectProject.value : ".",
+          }),
+        }
+      );
+    } catch (_) {
+      // Ignore network errors
+    }
+  }
+
+  function loadConversations() {
+    return conversationHistory;
+  }
+
+  function saveConversations(list) {
+    conversationHistory = list.slice(0, 50);
+  }
+
+  function getConversationLabel(convId) {
+    if (!convId) return "Nueva sesión";
+    const found = loadConversations().find((c) => c.id === convId);
+    return (found && found.name) || convId.slice(0, 12);
+  }
+
+  function upsertConversation(convId, customName) {
+    if (!convId) return;
+    const list = loadConversations();
+    const idx = list.findIndex((c) => c.id === convId);
+    const projectLabel =
+      selectProject && selectProject.selectedOptions[0]
+        ? selectProject.selectedOptions[0].textContent
+        : ".";
+    if (idx >= 0) {
+      if (customName) list[idx].name = customName;
+      list[idx].updatedAt = Date.now();
+    } else {
+      list.unshift({
+        id: convId,
+        name: customName || `${projectLabel} · ${convId.slice(0, 6)}`,
+        project: selectProject ? selectProject.value : ".",
+        updatedAt: Date.now(),
+      });
+    }
+    saveConversations(list);
+    renderConversationSelect();
+  }
+
+  function renderConversationSelect() {
+    if (!selectConversation) return;
+    const list = loadConversations();
+    selectConversation.replaceChildren();
+    const newOpt = document.createElement("option");
+    newOpt.value = "";
+    newOpt.textContent = "+ Nueva conversación";
+    selectConversation.appendChild(newOpt);
+
+    for (const item of list) {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.name || item.id.slice(0, 12);
+      selectConversation.appendChild(opt);
+    }
+    selectConversation.value = currentConversationId || "";
+  }
+
+  function updateControlsSummary() {
+    if (!controlsSummaryMeta) return;
+    const proj =
+      selectProject && selectProject.selectedOptions[0]
+        ? selectProject.selectedOptions[0].textContent
+        : ".";
+    const model = selectModel ? selectModel.value : "";
+    const effort = selectEffort ? selectEffort.value : "";
+    controlsSummaryMeta.textContent = `${proj} · ${model} (${effort})`;
+  }
+
+  function setControlsOpen(isOpen) {
+    if (!chatControlsBody || !btnToggleControls) return;
+    chatControlsBody.classList.toggle("hidden", !isOpen);
+    btnToggleControls.setAttribute("aria-expanded", String(isOpen));
+  }
+
   function setConversationId(convId) {
     currentConversationId = convId || null;
+    if (currentConversationId) {
+      upsertConversation(currentConversationId);
+    }
     if (convBadge) {
-      convBadge.textContent = currentConversationId
-        ? currentConversationId.slice(0, 12)
-        : "Nueva sesión";
+      convBadge.textContent = getConversationLabel(currentConversationId);
       convBadge.title = currentConversationId || "Nueva sesión";
+    }
+    if (selectConversation) {
+      selectConversation.value = currentConversationId || "";
     }
   }
 
@@ -57,7 +183,62 @@
       btnStop.disabled = !isGenerating;
       btnStop.classList.toggle("hidden", !isGenerating);
     }
-    if (btnNewChat) {
+    if (btnToggleControls) {
+    btnToggleControls.addEventListener("click", () => {
+      const isOpen = btnToggleControls.getAttribute("aria-expanded") === "true";
+      setControlsOpen(!isOpen);
+    });
+  }
+
+  if (btnCloseControls) {
+    btnCloseControls.addEventListener("click", () => setControlsOpen(false));
+  }
+
+  [selectProject, selectModel, selectEffort].forEach((el) => {
+    if (el) el.addEventListener("change", updateControlsSummary);
+  });
+
+  if (selectConversation) {
+    selectConversation.addEventListener("change", () => {
+      if (activeJobId) return;
+      const chosenId = selectConversation.value || null;
+      if (chosenId) {
+        const entry = loadConversations().find((c) => c.id === chosenId);
+        if (
+          entry &&
+          entry.project &&
+          selectProject &&
+          Array.from(selectProject.options).some((o) => o.value === entry.project)
+        ) {
+          selectProject.value = entry.project;
+          updateControlsSummary();
+        }
+      }
+      setConversationId(chosenId);
+    });
+  }
+
+  if (btnRenameChat) {
+    btnRenameChat.addEventListener("click", () => {
+      if (!currentConversationId) {
+        window.alert("Inicia una conversación primero para poder nombrarla.");
+        return;
+      }
+      const currentName = getConversationLabel(currentConversationId);
+      const nextName = window.prompt("Nombre de la conversación:", currentName);
+      if (nextName && nextName.trim()) {
+        const cleanName = nextName.trim();
+        upsertConversation(currentConversationId, cleanName);
+        setConversationId(currentConversationId);
+        saveConversationToServer(currentConversationId, cleanName);
+      }
+    });
+  }
+
+  renderConversationSelect();
+  updateControlsSummary();
+
+  if (btnNewChat) {
       btnNewChat.disabled = isGenerating;
     }
     if (!isGenerating) {
@@ -589,6 +770,61 @@
     });
   }
 
+  if (btnToggleControls) {
+    btnToggleControls.addEventListener("click", () => {
+      const isOpen = btnToggleControls.getAttribute("aria-expanded") === "true";
+      setControlsOpen(!isOpen);
+    });
+  }
+
+  if (btnCloseControls) {
+    btnCloseControls.addEventListener("click", () => setControlsOpen(false));
+  }
+
+  [selectProject, selectModel, selectEffort].forEach((el) => {
+    if (el) el.addEventListener("change", updateControlsSummary);
+  });
+
+  if (selectConversation) {
+    selectConversation.addEventListener("change", () => {
+      if (activeJobId) return;
+      const chosenId = selectConversation.value || null;
+      if (chosenId) {
+        const entry = loadConversations().find((c) => c.id === chosenId);
+        if (
+          entry &&
+          entry.project &&
+          selectProject &&
+          Array.from(selectProject.options).some((o) => o.value === entry.project)
+        ) {
+          selectProject.value = entry.project;
+          updateControlsSummary();
+        }
+      }
+      setConversationId(chosenId);
+    });
+  }
+
+  if (btnRenameChat) {
+    btnRenameChat.addEventListener("click", () => {
+      if (!currentConversationId) {
+        window.alert("Inicia una conversación primero para poder nombrarla.");
+        return;
+      }
+      const currentName = getConversationLabel(currentConversationId);
+      const nextName = window.prompt("Nombre de la conversación:", currentName);
+      if (nextName && nextName.trim()) {
+        const cleanName = nextName.trim();
+        upsertConversation(currentConversationId, cleanName);
+        setConversationId(currentConversationId);
+        saveConversationToServer(currentConversationId, cleanName);
+      }
+    });
+  }
+
+  renderConversationSelect();
+  updateControlsSummary();
+
   if (btnNewChat) {
     btnNewChat.addEventListener("click", () => {
       if (activeJobId) return;
@@ -636,6 +872,7 @@
   window.addEventListener("mewtwo:authenticated", () => {
     setWsBadge("connected", "Listo");
     loadProjects();
+    loadConversationsFromServer();
   });
 
   window.addEventListener("mewtwo:loggedout", () => {

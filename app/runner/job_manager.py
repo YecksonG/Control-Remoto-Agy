@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.runner.agy_process import DEFAULT_PRESENCE_DIR, AgyProcess
+from app.runner.conversations import ConversationStore
 from app.runner.models import JobCreate, JobInfo, StreamEvent
 from app.security import resolve_safe_path
 
@@ -188,6 +189,13 @@ class JobManager:
                 conv_id = parsed.get("conversation_id")
                 if conv_id and not record.info.conversation_id:
                     record.info.conversation_id = conv_id
+                    try:
+                        ConversationStore().upsert(
+                            conv_id,
+                            workspace=str(record.info.workspace),
+                        )
+                    except ValueError:
+                        pass
 
                 if parsed.get("event") == "result":
                     last_result_status = parsed.get("status")

@@ -8,7 +8,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Mewtwo Control Remoto</title>
   <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="icon" type="image/jpeg" href="/static/mewtwo-icon.jpg">
+  <link rel="apple-touch-icon" href="/static/mewtwo-icon.jpg">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
   <script defer src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
@@ -27,7 +28,7 @@
   <div id="login-overlay" class="login-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
     <form id="login-form" class="login-card">
       <div class="brand-group">
-        <img src="/static/icon.svg" alt="Mewtwo" class="brand-logo">
+        <img src="/static/mewtwo-icon.jpg" alt="Mewtwo" class="brand-logo">
         <h1 id="login-title">Mewtwo Control</h1>
       </div>
       <p>Ingresa tu PIN de acceso para desbloquear la sesión.</p>
@@ -50,7 +51,7 @@
   <div id="app-shell" class="app-shell">
     <header class="app-header">
       <div class="brand-group">
-        <img src="/static/icon.svg" alt="Mewtwo" class="brand-logo">
+        <img src="/static/mewtwo-icon.jpg" alt="Mewtwo" class="brand-logo">
         <h1 class="brand-title">Mewtwo</h1>
       </div>
       <div class="header-actions">
@@ -71,31 +72,55 @@
     <main class="app-main">
       <!-- View 1: Chat Streaming -->
       <section id="view-chat" class="view-section active" data-view="chat">
-        <div class="chat-controls">
-          <div class="controls-row">
-            <select id="select-project" class="field-select" aria-label="Proyecto">
-              <option value=".">Cargando proyectos...</option>
-            </select>
-            <select id="select-model" class="field-select" aria-label="Modelo">
-              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-              <option value="gemini-4-neon">gemini-4-neon</option>
-              <option value="gemini-3-flash">gemini-3-flash</option>
-            </select>
-            <select id="select-effort" class="field-select" aria-label="Effort">
-              <option value="low">low</option>
-              <option value="medium" selected>medium</option>
-              <option value="high">high</option>
-            </select>
-          </div>
-          <div class="controls-meta-row">
-            <label class="toggle-pill" for="toggle-notify">
-              <input id="toggle-notify" type="checkbox">
-              <span>Notificar Telegram</span>
-            </label>
-            <div class="meta-actions">
-              <span id="conv-badge" class="conv-badge" title="Conversation ID">Nueva sesión</span>
+        <div id="chat-controls-drawer" class="chat-controls-drawer">
+          <button
+            id="btn-toggle-controls"
+            type="button"
+            class="controls-toggle-bar"
+            aria-expanded="false"
+            aria-controls="chat-controls-body"
+          >
+            <span class="controls-summary">
+              <span id="conv-badge" class="conv-badge" title="Conversación actual">Nueva sesión</span>
+              <span id="controls-summary-meta" class="controls-summary-meta">· ·</span>
+            </span>
+            <span class="controls-chevron" aria-hidden="true">▾</span>
+          </button>
+
+          <div id="chat-controls-body" class="chat-controls hidden">
+            <div class="controls-row">
+              <select id="select-project" class="field-select" aria-label="Proyecto">
+                <option value=".">Cargando proyectos...</option>
+              </select>
+              <select id="select-model" class="field-select" aria-label="Modelo">
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-4-neon">gemini-4-neon</option>
+                <option value="gemini-3-flash">gemini-3-flash</option>
+              </select>
+              <select id="select-effort" class="field-select" aria-label="Effort">
+                <option value="low">low</option>
+                <option value="medium" selected>medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <div class="controls-conv-row">
+              <select id="select-conversation" class="field-select" aria-label="Historial de conversaciones">
+                <option value="">Nueva conversación</option>
+              </select>
+              <button id="btn-rename-chat" type="button" class="btn-secondary" title="Nombrar conversación">
+                Nombrar
+              </button>
               <button id="btn-new-chat" type="button" class="btn-secondary" title="Nueva conversación">
-                Nueva conv.
+                Nueva
+              </button>
+            </div>
+            <div class="controls-meta-row">
+              <label class="toggle-pill" for="toggle-notify">
+                <input id="toggle-notify" type="checkbox">
+                <span>Notificar Telegram</span>
+              </label>
+              <button id="btn-close-controls" type="button" class="btn-secondary">
+                Listo
               </button>
             </div>
           </div>
@@ -109,7 +134,7 @@
         </div>
 
         <form id="chat-form" class="chat-composer">
-          <input id="invoice-file-input" type="file" accept="image/*" capture="environment" class="hidden" aria-hidden="true">
+          <input id="invoice-file-input" type="file" accept="image/*" class="hidden" aria-hidden="true">
           <button id="btn-attach-invoice" type="button" class="icon-btn" title="Adjuntar factura OCR" aria-label="Adjuntar factura OCR">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
