@@ -219,6 +219,20 @@ def test_session_token_creation_and_verification() -> None:
     assert verify_session_token(expired, secret) is False
 
 
+def test_verify_session_token_rejects_non_ascii_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = _configure_auth_env(tmp_path, monkeypatch)
+    assert verify_session_token("abc.café", secret) is False
+
+    client = TestClient(app, base_url="https://testserver")
+    resp = client.get(
+        "/api/auth/me",
+        headers=[(b"cookie", f"{SESSION_COOKIE_NAME}=abc.caf\xe9".encode("latin-1"))],
+    )
+    assert resp.status_code == 401
+
+
 def test_login_cookie_flags_me_and_logout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

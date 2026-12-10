@@ -90,6 +90,7 @@ def verify_session_token(token: str | None, secret: str) -> bool:
     encoded, sig = token.split(".", 1)
     try:
         encoded_bytes = encoded.encode("ascii")
+        sig_bytes = sig.encode("ascii")
     except UnicodeEncodeError:
         return False
 
@@ -98,7 +99,7 @@ def verify_session_token(token: str | None, secret: str) -> bool:
         encoded_bytes,
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
+    if not hmac.compare_digest(sig_bytes, expected_sig.encode("ascii")):
         return False
 
     try:
