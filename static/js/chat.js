@@ -349,6 +349,9 @@
             "/api/jobs/" + encodeURIComponent(activeJobId),
             { method: "GET" }
           );
+          if (res.status === 401) {
+            return;
+          }
           if (res.status === 404) {
             finishActiveJob("error");
             return;
@@ -545,7 +548,9 @@
           { method: "POST" }
         );
         if (res.status === 404) {
-          finishActiveJob("cancelled");
+          if (activeJobId === jobIdToCancel) {
+            finishActiveJob("cancelled");
+          }
           return;
         }
         if (res.ok) {
@@ -569,7 +574,9 @@
               }
               activeWs = null;
             }
-            finishActiveJob(cancelStatus);
+            if (activeJobId === jobIdToCancel) {
+              finishActiveJob(cancelStatus);
+            }
           }
         } else if (activeJobId === jobIdToCancel) {
           btnStop.disabled = false;
@@ -640,6 +647,8 @@
     }
     if (activeWs) {
       try {
+        activeWs.onclose = null;
+        activeWs.onerror = null;
         activeWs.close();
       } catch (_) {
         // Ignore

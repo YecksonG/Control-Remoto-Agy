@@ -1,11 +1,15 @@
-const CACHE_NAME = "mewtwo-shell-v1";
+const CACHE_NAME = "mewtwo-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
   "/static/icon.svg",
   "/static/css/app.css",
   "/static/js/api.js",
-  "/static/js/chat.js"
+  "/static/js/chat.js",
+  "/static/js/system-panel.js",
+  "/static/js/vault-files.js",
+  "/static/js/ocr-modal.js",
+  "/static/js/terminal.js"
 ];
 
 self.addEventListener("install", (event) => {

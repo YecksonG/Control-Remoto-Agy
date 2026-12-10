@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,6 +46,10 @@ def test_pwa_and_static_assets_return_200() -> None:
         ("/static/css/app.css", "text/css"),
         ("/static/js/api.js", "javascript"),
         ("/static/js/chat.js", "javascript"),
+        ("/static/js/system-panel.js", "javascript"),
+        ("/static/js/vault-files.js", "javascript"),
+        ("/static/js/ocr-modal.js", "javascript"),
+        ("/static/js/terminal.js", "javascript"),
     ]
     for path, expected_ct in expected_routes:
         res = client.get(path)
@@ -59,12 +65,26 @@ def test_pwa_and_static_assets_return_200() -> None:
         'id="toggle-notify"',
         'id="btn-new-chat"',
         'id="btn-attach-invoice"',
+        'id="ocr-modal-root"',
         'id="view-vault"',
         'id="view-system"',
         'id="view-terminal"',
+        "/static/js/system-panel.js",
+        "/static/js/vault-files.js",
+        "/static/js/ocr-modal.js",
+        "/static/js/terminal.js",
         "viewport-fit=cover",
     ):
         assert required_id in html
+
+    sw_text = client.get("/service-worker.js").text
+    for asset in (
+        "/static/js/system-panel.js",
+        "/static/js/vault-files.js",
+        "/static/js/ocr-modal.js",
+        "/static/js/terminal.js",
+    ):
+        assert asset in sw_text
 
     manifest = client.get("/manifest.json").json()
     assert manifest["background_color"] == "#08090a"
@@ -105,6 +125,25 @@ def test_static_js_has_no_unsafe_innerhtml_or_localstorage_tokens() -> None:
                 assert "DOMPurify.sanitize(" in line, (
                     f"Unsafe innerHTML without DOMPurify.sanitize in {js_file.name}:{line_no}: {line}"
                 )
+
+
+def test_all_js_files_pass_node_syntax_check() -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    js_files = sorted((repo_root / "static" / "js").glob("*.js"))
+    js_files.append(repo_root / "static" / "service-worker.js")
+
+    for js_file in js_files:
+        proc = subprocess.run(
+            [node_bin, "--check", str(js_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"node --check failed for {js_file}: {proc.stderr}"
 
 
 def test_ui_login_projects_job_and_ws_flow(
