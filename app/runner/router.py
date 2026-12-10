@@ -40,14 +40,22 @@ class ProjectsResponse(BaseModel):
     projects: list[ProjectItem]
 
 
+def create_default_job_manager() -> JobManager:
+    """Create the default `JobManager` configured from runtime settings."""
+    settings = get_settings()
+    return JobManager(
+        base_dir=settings.base_dir,
+        allowed_exact_dirs=(Path("/home/yg"), Path("~/ObsidianVault").expanduser()),
+    )
+
+
 def _ensure_job_manager(app: object) -> JobManager:
     state = getattr(app, "state", None)
     manager = getattr(state, "job_manager", None) if state is not None else None
     if isinstance(manager, JobManager):
         return manager
 
-    settings = get_settings()
-    manager = JobManager(base_dir=settings.base_dir)
+    manager = create_default_job_manager()
     if state is not None:
         state.job_manager = manager
     return manager
@@ -153,6 +161,9 @@ async def list_projects(
         except OSError:
             return
 
+        if name is None and resolved.name.startswith("."):
+            return
+
         resolved_str = str(resolved)
         if resolved_str in seen_paths:
             return
@@ -226,7 +237,8 @@ async def ws_job_stream(
                 ev = await queue.get()
                 if ev is None:
                     with contextlib.suppress(Exception):
-                        await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
+                        async with send_lock:
+                            await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
                     break
                 async with send_lock:
                     await websocket.send_text(ev.model_dump_json(exclude_none=True))

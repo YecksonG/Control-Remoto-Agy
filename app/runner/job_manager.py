@@ -42,12 +42,16 @@ class JobManager:
         self,
         *,
         base_dir: Path | None = None,
+        allowed_exact_dirs: Sequence[Path] = (),
         state_dir: Path | None = None,
         presence_dir: Path | None = None,
         agy_cmd: Sequence[str] = ("agy",),
         notify_cmd: Sequence[str] | None = None,
     ) -> None:
         self.base_dir = (base_dir or Path("/home/yg")).expanduser().resolve()
+        self.allowed_exact_dirs: tuple[Path, ...] = tuple(
+            p.expanduser().resolve() for p in allowed_exact_dirs
+        )
         self.state_dir = (state_dir or DEFAULT_STATE_DIR).expanduser()
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.presence_dir = (presence_dir or DEFAULT_PRESENCE_DIR).expanduser()
@@ -80,9 +84,20 @@ class JobManager:
 
         return event
 
+    def _resolve_workspace(self, workspace: str) -> Path:
+        try:
+            return resolve_safe_path(self.base_dir, workspace)
+        except PermissionError:
+            if "\x00" in workspace or not self.allowed_exact_dirs:
+                raise
+            candidate = (self.base_dir / workspace).resolve()
+            if candidate in self.allowed_exact_dirs:
+                return candidate
+            raise
+
     async def start_job(self, job_create: JobCreate) -> JobInfo:
         """Validate workspace & locks, spawn `AgyProcess`, and run it decoupled."""
-        workspace_path = resolve_safe_path(self.base_dir, job_create.workspace)
+        workspace_path = self._resolve_workspace(job_create.workspace)
         if not workspace_path.is_dir():
             raise NotADirectoryError(f"Workspace no existe o no es un directorio: {workspace_path}")
 

@@ -26,6 +26,7 @@ from app.auth import (
 )
 from app.config import get_settings
 from app.runner.job_manager import JobManager
+from app.runner.router import create_default_job_manager
 from app.runner.router import router as runner_router
 
 
@@ -33,8 +34,7 @@ from app.runner.router import router as runner_router
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize shared `JobManager` and shut it down cleanly on exit."""
     if not isinstance(getattr(app.state, "job_manager", None), JobManager):
-        settings = get_settings()
-        app.state.job_manager = JobManager(base_dir=settings.base_dir)
+        app.state.job_manager = create_default_job_manager()
     try:
         yield
     finally:

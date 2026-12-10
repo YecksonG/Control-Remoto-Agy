@@ -1203,6 +1203,8 @@ def test_api_projects_lists_non_hidden_dirs(
     (tmp_path / "proj-alpha").mkdir()
     (tmp_path / "proj-beta").mkdir()
     (tmp_path / ".hidden-secret").mkdir()
+    (tmp_path / ".hidden-target").mkdir()
+    (tmp_path / "alias-to-hidden").symlink_to(tmp_path / ".hidden-target")
     (tmp_path / "plain-file.txt").write_text("x", encoding="utf-8")
 
     try:
@@ -1217,6 +1219,7 @@ def test_api_projects_lists_non_hidden_dirs(
             assert "proj-alpha" in names
             assert "proj-beta" in names
             assert ".hidden-secret" not in names
+            assert "alias-to-hidden" not in names
             assert "plain-file.txt" not in names
             assert all(not name.startswith(".") for name in names)
             assert str((tmp_path / "proj-alpha").resolve()) in paths
@@ -1275,3 +1278,43 @@ def test_api_ws_disk_only_replay_and_unknown_job(
             assert replayed[-1]["status"] == "completed"
     finally:
         app.state.job_manager = None
+
+
+@pytest.mark.anyio
+async def test_manager_allowed_exact_dirs_permits_exact_root_but_rejects_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "echo_args")
+
+    base_dir = tmp_path / "Desarrollo"
+    base_dir.mkdir()
+    extra_root = tmp_path / "home_root"
+    extra_root.mkdir()
+    extra_child = extra_root / ".ssh"
+    extra_child.mkdir()
+    vault_dir = tmp_path / "ObsidianVault"
+    vault_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=base_dir,
+        allowed_exact_dirs=(extra_root, vault_dir),
+        state_dir=tmp_path / "state",
+        presence_dir=tmp_path / "presence",
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    # Exact allowed roots succeed even though they are outside base_dir
+    for target in (str(extra_root), str(vault_dir)):
+        info = await manager.start_job(JobCreate(prompt="ok", workspace=target))
+        _, q = manager.subscribe(info.job_id, last_seq=0)
+        while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+            pass
+        assert manager.get_job(info.job_id).status == "completed"
+
+    # Arbitrary child or sibling outside base_dir is still rejected
+    with pytest.raises(PermissionError):
+        await manager.start_job(JobCreate(prompt="nope", workspace=str(extra_child)))
+    with pytest.raises(PermissionError):
+        await manager.start_job(JobCreate(prompt="nope", workspace="file\x00.txt"))
