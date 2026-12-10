@@ -97,11 +97,14 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
     if pgid <= 0:
         return
 
+    loop = asyncio.get_running_loop()
     sigkill_sent = False
+    grace_deadline: float | None = None
     try:
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 os.killpg(pgid, signal.SIGTERM)
+            grace_deadline = loop.time() + TERMINATE_TIMEOUT
             try:
                 await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
             except TimeoutError:
@@ -110,14 +113,14 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
                 sigkill_sent = True
                 with contextlib.suppress(TimeoutError, ProcessLookupError, OSError):
                     await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
-        else:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                await proc.wait()
 
         if _pgid_exists(pgid):
             if not sigkill_sent:
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + TERMINATE_TIMEOUT
+                deadline = (
+                    grace_deadline
+                    if grace_deadline is not None
+                    else loop.time() + TERMINATE_TIMEOUT
+                )
                 while _pgid_exists(pgid) and loop.time() < deadline:
                     await asyncio.sleep(0.02)
             if _pgid_exists(pgid):
@@ -308,11 +311,13 @@ async def run_pty_websocket(
         with contextlib.suppress(OSError):
             os.close(master_fd)
         with anyio.CancelScope(shield=True):
-            for task in (reader_task, writer_task):
-                if task is not None and not task.done():
-                    task.cancel()
-            pending_tasks = [t for t in (reader_task, writer_task) if t is not None]
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
-            if proc is not None:
-                await _terminate_process_group(proc)
+            try:
+                for task in (reader_task, writer_task):
+                    if task is not None and not task.done():
+                        task.cancel()
+                pending_tasks = [t for t in (reader_task, writer_task) if t is not None]
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+            finally:
+                if proc is not None:
+                    await _terminate_process_group(proc)

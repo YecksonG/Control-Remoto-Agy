@@ -11,6 +11,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -850,12 +851,14 @@ def test_ws_terminal_kills_detached_pgid_child_when_leader_exits_first(
         ws.send_json({"type": "input", "data": cmd})
 
         deadline = time.monotonic() + 2.0
+        parts: list[str] = []
         while time.monotonic() < deadline:
-            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip():
-                break
+            if pid_file.exists():
+                parts = pid_file.read_text(encoding="utf-8").strip().split()
+                if len(parts) == 2:
+                    break
             time.sleep(0.02)
 
-        parts = pid_file.read_text(encoding="utf-8").strip().split()
         assert len(parts) == 2
         child_pid, child_pgid = int(parts[0]), int(parts[1])
         assert child_pgid == shell_pid
@@ -913,3 +916,123 @@ async def test_terminate_process_group_sends_sigkill_when_cancelled_mid_grace(
             await proc.wait()
 
     assert proc.returncode == -signal.SIGKILL
+
+
+@pytest.mark.anyio
+async def test_terminate_process_group_kills_surviving_pgid_when_already_reaped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 0.2)
+    pid_file = tmp_path / "surviving_child.pid"
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        (
+            "import os, signal, subprocess, sys, time; "
+            "child = subprocess.Popen("
+            "[sys.executable, '-c', "
+            "\"import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+            "time.sleep(60)\"], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+        ),
+        start_new_session=True,
+    )
+    await asyncio.wait_for(proc.wait(), timeout=2.0)
+    assert proc.returncode == 0
+
+    deadline = time.monotonic() + 2.0
+    child_pid: int | None = None
+    while time.monotonic() < deadline:
+        if pid_file.exists():
+            raw = pid_file.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                child_pid = int(raw)
+                break
+        await asyncio.sleep(0.02)
+
+    assert child_pid is not None
+    assert _is_pid_alive(child_pid)
+
+    try:
+        await pty_terminal_mod._terminate_process_group(proc)
+        kill_deadline = time.monotonic() + 2.0
+        while _is_pid_alive(child_pid) and time.monotonic() < kill_deadline:
+            await asyncio.sleep(0.05)
+        assert not _is_pid_alive(child_pid)
+    finally:
+        if _is_pid_alive(child_pid):
+            os.kill(child_pid, signal.SIGKILL)
+
+
+@pytest.mark.anyio
+async def test_run_pty_websocket_kills_pgid_when_cancelled_during_task_gather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 0.2)
+    ws = AsyncMock()
+    ws.accept = AsyncMock()
+    ws.close = AsyncMock()
+
+    sent_cmd = False
+
+    async def hang_recv() -> dict[str, str]:
+        nonlocal sent_cmd
+        if not sent_cmd:
+            sent_cmd = True
+            cmd = (
+                f"exec {sys.executable} -c "
+                '"import os, signal, time; '
+                "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print('CANCEL_' f'PID={os.getpid()}', flush=True); "
+                'time.sleep(60)"\n'
+            )
+            return {"type": "websocket.receive", "text": cmd}
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            raise
+        return {"type": "websocket.disconnect"}
+
+    ws.receive = hang_recv
+    target_pid: int | None = None
+    buf = ""
+
+    async def capture_send(text: str) -> None:
+        nonlocal target_pid, buf
+        buf += text
+        match = re.search(r"CANCEL_PID=(\d+)", buf)
+        if match:
+            target_pid = int(match.group(1))
+
+    ws.send_text = capture_send
+
+    task = asyncio.create_task(
+        pty_terminal_mod.run_pty_websocket(ws, shell="/bin/bash")
+    )
+    deadline = time.monotonic() + 2.0
+    while target_pid is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+    assert target_pid is not None
+    assert _is_pid_alive(target_pid)
+
+    task.cancel()
+    await asyncio.sleep(0.01)
+    task.cancel()  # Cancel again while finally: is awaiting gather()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    try:
+        kill_deadline = time.monotonic() + 2.0
+        while _is_pid_alive(target_pid) and time.monotonic() < kill_deadline:
+            await asyncio.sleep(0.05)
+        assert not _is_pid_alive(target_pid)
+    finally:
+        if _is_pid_alive(target_pid):
+            os.kill(target_pid, signal.SIGKILL)
