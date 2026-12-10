@@ -81,7 +81,7 @@ class OcrJsonRequest(BaseModel):
     """JSON request body for `POST /api/invoices/ocr`."""
 
     image_base64: str
-    mime_type: str = "image/jpeg"
+    mime_type: str | None = None
     tasa_bcv: float | None = None
 
     @field_validator("image_base64")
@@ -91,7 +91,9 @@ class OcrJsonRequest(BaseModel):
 
     @field_validator("mime_type")
     @classmethod
-    def validate_mime_type(cls, v: str) -> str:
+    def validate_mime_type(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
         return normalize_mime_type(v)
 
     @field_validator("tasa_bcv")

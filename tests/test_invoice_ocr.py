@@ -233,6 +233,25 @@ def test_ocr_json_data_url_and_mime_size_validation(
     assert r_ok.json()["mime_type"] == "image/jpeg"
     assert calls == 1
 
+    # Valid JSON with data URL and omitted mime_type preserves data URL MIME (image/png)
+    r_data_mime = client.post(
+        "/api/invoices/ocr",
+        json={"image_base64": f"data:image/png;base64,{b64_png}"},
+    )
+    assert r_data_mime.status_code == 200
+    assert r_data_mime.json()["mime_type"] == "image/png"
+    assert calls == 2
+
+    # Non-finite tasa_bcv in multipart form rejected with 400
+    for bad_tasa in ("nan", "inf", "-inf", "0"):
+        r_bad_tasa = client.post(
+            "/api/invoices/ocr",
+            files={"file": ("f.jpg", b"jpeg-data", "image/jpeg")},
+            data={"tasa_bcv": bad_tasa},
+        )
+        assert r_bad_tasa.status_code == 400
+    assert calls == 2
+
 
 def test_confirm_compra_insumos_and_gasto_general(
     invoice_env: dict[str, Any],

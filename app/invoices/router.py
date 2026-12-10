@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import threading
 import time
 import uuid
@@ -221,8 +222,8 @@ async def _parse_ocr_input(request: Request) -> tuple[str, str, float | None]:
         if isinstance(raw_tasa, str) and raw_tasa.strip():
             try:
                 parsed_tasa = float(raw_tasa.strip())
-                if parsed_tasa <= 0:
-                    raise ValueError("tasa_bcv must be positive")
+                if not math.isfinite(parsed_tasa) or parsed_tasa <= 0:
+                    raise ValueError("tasa_bcv must be positive and finite")
                 tasa_bcv = parsed_tasa
             except ValueError as exc:
                 raise HTTPException(
