@@ -197,11 +197,10 @@ async def ws_job_stream(
 ) -> None:
     """Stream job events with `last_seq` replay; disconnecting never kills the job."""
     replay_from = max(0, last_seq)
-    queue: asyncio.Queue[StreamEvent | None] | None = None
     disk_only_events: list[StreamEvent] | None = None
 
     try:
-        missed, queue = job_manager.subscribe(job_id, last_seq=replay_from)
+        job_manager.get_job(job_id)
     except KeyError:
         try:
             disk_only_events = job_manager.get_events_since(job_id, last_seq=replay_from)
@@ -225,50 +224,54 @@ async def ws_job_stream(
             pass
         return
 
-    assert queue is not None
-
-    async def _sender() -> None:
-        try:
-            for ev in missed:
-                async with send_lock:
-                    await websocket.send_text(ev.model_dump_json(exclude_none=True))
-
-            while True:
-                ev = await queue.get()
-                if ev is None:
-                    with contextlib.suppress(Exception):
-                        async with send_lock:
-                            await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
-                    break
-                async with send_lock:
-                    await websocket.send_text(ev.model_dump_json(exclude_none=True))
-        except (WebSocketDisconnect, RuntimeError):
-            return
-
-    async def _receiver() -> None:
-        try:
-            while True:
-                raw_msg = await websocket.receive_text()
-                try:
-                    data = json.loads(raw_msg)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-
-                if data.get("type") == "ping":
-                    async with send_lock:
-                        await websocket.send_json({"type": "pong"})
-                elif data.get("action") == "cancel":
-                    with contextlib.suppress(KeyError):
-                        await job_manager.cancel_job(job_id)
-        except (WebSocketDisconnect, RuntimeError):
-            return
-
-    sender_task = asyncio.create_task(_sender())
-    receiver_task = asyncio.create_task(_receiver())
+    queue: asyncio.Queue[StreamEvent | None] | None = None
+    sender_task: asyncio.Task[None] | None = None
+    receiver_task: asyncio.Task[None] | None = None
 
     try:
+        missed, queue = job_manager.subscribe(job_id, last_seq=replay_from)
+
+        async def _sender() -> None:
+            try:
+                for ev in missed:
+                    async with send_lock:
+                        await websocket.send_text(ev.model_dump_json(exclude_none=True))
+
+                while True:
+                    ev = await queue.get()
+                    if ev is None:
+                        with contextlib.suppress(Exception):
+                            async with send_lock:
+                                await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
+                        break
+                    async with send_lock:
+                        await websocket.send_text(ev.model_dump_json(exclude_none=True))
+            except (WebSocketDisconnect, RuntimeError):
+                return
+
+        async def _receiver() -> None:
+            try:
+                while True:
+                    raw_msg = await websocket.receive_text()
+                    try:
+                        data = json.loads(raw_msg)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+
+                    if data.get("type") == "ping":
+                        async with send_lock:
+                            await websocket.send_json({"type": "pong"})
+                    elif data.get("action") == "cancel":
+                        with contextlib.suppress(KeyError):
+                            job_manager.request_cancel(job_id)
+            except (WebSocketDisconnect, RuntimeError):
+                return
+
+        sender_task = asyncio.create_task(_sender())
+        receiver_task = asyncio.create_task(_receiver())
+
         done, pending = await asyncio.wait(
             {sender_task, receiver_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -281,4 +284,10 @@ async def ws_job_stream(
             with contextlib.suppress(asyncio.CancelledError):
                 task.result()
     finally:
-        job_manager.unsubscribe(job_id, queue)
+        for task in (sender_task, receiver_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        if queue is not None:
+            job_manager.unsubscribe(job_id, queue)

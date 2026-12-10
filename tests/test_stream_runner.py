@@ -73,6 +73,8 @@ if mode == "slow_stream":
     sys.exit(0)
 
 if mode == "spawn_child_and_wait":
+    if os.environ.get("FAKE_IGNORE_SIGTERM") == "1":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     pid_file = os.environ["FAKE_CHILD_PID_FILE"]
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     with open(pid_file, "w", encoding="utf-8") as fh:
@@ -1318,3 +1320,88 @@ async def test_manager_allowed_exact_dirs_permits_exact_root_but_rejects_childre
         await manager.start_job(JobCreate(prompt="nope", workspace=str(extra_child)))
     with pytest.raises(PermissionError):
         await manager.start_job(JobCreate(prompt="nope", workspace="file\x00.txt"))
+
+
+def test_api_ws_aborted_handshake_leaves_zero_subscribers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import WebSocket
+    from fastapi.testclient import TestClient
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    manager, token = _setup_api_manager(tmp_path, monkeypatch, mode="slow_stream")
+
+    async def _abort_accept(self: WebSocket) -> None:
+        raise RuntimeError("aborted handshake")
+
+    monkeypatch.setattr(WebSocket, "accept", _abort_accept)
+
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+            resp = client.post("/api/jobs", json={"prompt": "handshake", "workspace": "ws"})
+            assert resp.status_code == 201
+            job_id = resp.json()["job_id"]
+
+            with pytest.raises(RuntimeError, match="aborted handshake"), client.websocket_connect(
+                f"/ws/jobs/{job_id}"
+            ):
+                pass
+
+            assert manager.subscriber_count(job_id) == 0
+            client.post(f"/api/jobs/{job_id}/cancel")
+    finally:
+        app.state.job_manager = None
+
+
+def test_api_ws_cancel_followed_by_immediate_disconnect_completes_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.auth import SESSION_COOKIE_NAME
+    from app.main import app
+
+    pid_file = tmp_path / "ws_disconnect_child.pid"
+    _, token = _setup_api_manager(tmp_path, monkeypatch, mode="spawn_child_and_wait")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file))
+    monkeypatch.setenv("FAKE_IGNORE_SIGTERM", "1")
+
+    try:
+        with TestClient(app) as client:
+            client.cookies.set(SESSION_COOKIE_NAME, token)
+            resp = client.post("/api/jobs", json={"prompt": "wait", "workspace": "ws"})
+            assert resp.status_code == 201
+            job_id = resp.json()["job_id"]
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pid_file.exists():
+                time.sleep(0.05)
+            assert pid_file.exists()
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            assert _is_pid_alive(child_pid)
+
+            with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+                ws.send_json({"action": "cancel"})
+                # Immediately disconnect during the 3s SIGTERM -> SIGKILL grace window
+
+            deadline = time.monotonic() + 6.0
+            final_status = None
+            while time.monotonic() < deadline:
+                status_resp = client.get(f"/api/jobs/{job_id}")
+                assert status_resp.status_code == 200
+                final_status = status_resp.json()["status"]
+                if final_status == "cancelled":
+                    break
+                time.sleep(0.1)
+
+            assert final_status == "cancelled"
+            for _ in range(20):
+                if not _is_pid_alive(child_pid):
+                    break
+                time.sleep(0.05)
+            assert not _is_pid_alive(child_pid)
+    finally:
+        app.state.job_manager = None

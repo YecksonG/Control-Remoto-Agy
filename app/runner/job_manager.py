@@ -372,6 +372,25 @@ class JobManager:
         if record is not None:
             record.subscribers.discard(queue)
 
+    def request_cancel(self, job_id: str) -> asyncio.Task[None] | None:
+        """Schedule `cancel_job(job_id)` in a tracked background task and return immediately."""
+        record = self._jobs.get(job_id)
+        if record is None:
+            raise KeyError(f"Job '{job_id}' no encontrado")
+        if record.info.status in TERMINAL_STATUSES or record.cancelled:
+            return None
+
+        record.cancelled = True
+
+        async def _run_cancel() -> None:
+            with contextlib.suppress(KeyError):
+                await self.cancel_job(job_id)
+
+        task = asyncio.create_task(_run_cancel())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     async def cancel_job(self, job_id: str) -> JobInfo:
         """Explicitly cancel a running job and terminate its process group."""
         record = self._jobs.get(job_id)
