@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import signal
 import sys
 import time
 import zipfile
@@ -19,6 +20,7 @@ from app.files import downloader as downloader_mod
 from app.files.downloader import FileDownloader
 from app.files.vault_browser import VaultBrowser
 from app.main import app
+from app.system import pty_terminal as pty_terminal_mod
 from app.system.services import (
     ServiceCommandError,
     ServiceManager,
@@ -721,3 +723,98 @@ def test_ws_terminal_shell_exit_closes_websocket_cleanly(
     while _is_pid_alive(shell_pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _is_pid_alive(shell_pid)
+
+
+def test_ws_terminal_kills_pgid_child_trapping_sigterm_on_disconnect(
+    isolated_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 0.2)
+    client = _auth_client(str(isolated_env["token"]))
+    shell_pid: int | None = None
+    child_pid: int | None = None
+
+    with client.websocket_connect("/ws/terminal") as ws:
+        ws.send_json({"type": "input", "data": "echo SHELL_PID=$$\n"})
+        shell_pid = int(_recv_until_regex(ws, r"SHELL_PID=(\d+)").group(1))
+
+        # Disable job control so the background child stays in the shell's PGID,
+        # and trap both SIGTERM and SIGHUP so it survives leader exit until SIGKILL.
+        ws.send_json({"type": "input", "data": "set +m\n"})
+        cmd = (
+            f"{sys.executable} -c "
+            '"import os, signal, time; '
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+            "print('CHILD_' f'PID={os.getpid()} CHILD_PGID={os.getpgrp()}', flush=True); "
+            'time.sleep(60)" &\n'
+        )
+        ws.send_json({"type": "input", "data": cmd})
+        match = _recv_until_regex(ws, r"CHILD_PID=(\d+) CHILD_PGID=(\d+)")
+        child_pid = int(match.group(1))
+        child_pgid = int(match.group(2))
+
+        assert child_pgid == shell_pid
+        assert _is_pid_alive(child_pid)
+
+    assert shell_pid is not None
+    assert child_pid is not None
+    deadline = time.monotonic() + 2.0
+    while (_is_pid_alive(shell_pid) or _is_pid_alive(child_pid)) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.05)
+    assert not _is_pid_alive(shell_pid)
+    assert not _is_pid_alive(child_pid)
+
+
+def test_ws_terminal_kills_leader_trapping_sigterm_on_disconnect(
+    isolated_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pty_terminal_mod, "TERMINATE_TIMEOUT", 0.2)
+    client = _auth_client(str(isolated_env["token"]))
+    leader_pid: int | None = None
+
+    with client.websocket_connect("/ws/terminal") as ws:
+        cmd = (
+            f"exec {sys.executable} -c "
+            '"import os, signal, time; '
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+            "print('LEADER_' f'PID={os.getpid()}', flush=True); "
+            'time.sleep(60)"\n'
+        )
+        ws.send_json({"type": "input", "data": cmd})
+        leader_pid = int(_recv_until_regex(ws, r"LEADER_PID=(\d+)").group(1))
+        assert _is_pid_alive(leader_pid)
+
+    assert leader_pid is not None
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(leader_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _is_pid_alive(leader_pid)
+
+
+@pytest.mark.anyio
+async def test_terminate_process_group_skips_sigterm_when_already_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(pty_terminal_mod.os, "killpg", fake_killpg)
+
+    class AlreadyReapedProc:
+        pid = 424242
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    await pty_terminal_mod._terminate_process_group(AlreadyReapedProc())  # type: ignore[arg-type]
+    assert killpg_calls == [(424242, 0)]
+    assert all(sig != signal.SIGTERM for _, sig in killpg_calls)

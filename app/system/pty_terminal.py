@@ -12,6 +12,7 @@ import struct
 import termios
 from pathlib import Path
 
+import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
 DEFAULT_COLS = 80
@@ -75,25 +76,53 @@ async def _write_pty(master_fd: int, data: bytes) -> None:
         offset += written
 
 
+def _pgid_exists(pgid: int) -> bool:
+    """Return True if at least one process still exists in process group `pgid`."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
     """Terminate the PTY child process group (`SIGTERM` -> `SIGKILL`) and reap."""
-    if proc.pid > 0:
-        with contextlib.suppress(ProcessLookupError, OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
+    pgid = proc.pid
+    if pgid <= 0:
+        return
+
+    sigkill_sent = False
 
     if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
-            return
         except TimeoutError:
-            if proc.pid > 0:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            sigkill_sent = True
             with contextlib.suppress(TimeoutError, ProcessLookupError, OSError):
                 await asyncio.wait_for(proc.wait(), timeout=TERMINATE_TIMEOUT)
     else:
         with contextlib.suppress(ProcessLookupError, OSError):
             await proc.wait()
+
+    if _pgid_exists(pgid):
+        if not sigkill_sent:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TERMINATE_TIMEOUT
+            while _pgid_exists(pgid) and loop.time() < deadline:
+                await asyncio.sleep(0.02)
+        if _pgid_exists(pgid):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
 
 
 async def run_pty_websocket(
@@ -111,6 +140,8 @@ async def run_pty_websocket(
     proc: asyncio.subprocess.Process | None = None
     loop = asyncio.get_running_loop()
     reader_registered = False
+    reader_task: asyncio.Task[None] | None = None
+    writer_task: asyncio.Task[None] | None = None
 
     try:
         set_pty_winsize(master_fd, rows, cols)
@@ -264,5 +295,12 @@ async def run_pty_websocket(
                 loop.remove_reader(master_fd)
         with contextlib.suppress(OSError):
             os.close(master_fd)
-        if proc is not None:
-            await _terminate_process_group(proc)
+        with anyio.CancelScope(shield=True):
+            for task in (reader_task, writer_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            pending_tasks = [t for t in (reader_task, writer_task) if t is not None]
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            if proc is not None:
+                await _terminate_process_group(proc)
