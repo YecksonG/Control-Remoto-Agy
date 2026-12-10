@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.runner.agy_process import DEFAULT_PRESENCE_DIR, AgyProcess
+from app.runner.models import JobCreate, JobInfo, StreamEvent
+from app.security import resolve_safe_path
+
+DEFAULT_STATE_DIR = Path("~/.local/state/mewtwo/jobs")
+DEFAULT_NOTIFY_BIN = Path("~/.local/bin/notify-telegram")
+TERMINAL_STATUSES = frozenset({"completed", "error", "cancelled"})
+
+
+class ConversationBusyError(RuntimeError):
+    """Raised when attempting to start a turn on a conversation that already has a running job."""
+
+
+@dataclass
+class _JobRecord:
+    info: JobInfo
+    process: AgyProcess
+    jsonl_path: Path
+    events: list[StreamEvent] = field(default_factory=list)
+    subscribers: set[asyncio.Queue[StreamEvent | None]] = field(default_factory=set)
+    task: asyncio.Task[None] | None = None
+    cancelled: bool = False
+
+
+class JobManager:
+    """Manages decoupled `agy` stream-json jobs, replay buffers, and notifications."""
+
+    def __init__(
+        self,
+        *,
+        base_dir: Path | None = None,
+        state_dir: Path | None = None,
+        presence_dir: Path | None = None,
+        agy_cmd: Sequence[str] = ("agy",),
+        notify_cmd: Sequence[str] | None = None,
+    ) -> None:
+        self.base_dir = (base_dir or Path("/home/yg")).expanduser().resolve()
+        self.state_dir = (state_dir or DEFAULT_STATE_DIR).expanduser()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.presence_dir = (presence_dir or DEFAULT_PRESENCE_DIR).expanduser()
+        self.agy_cmd = tuple(agy_cmd)
+        if notify_cmd is not None:
+            self.notify_cmd = tuple(notify_cmd)
+        else:
+            self.notify_cmd = (str(DEFAULT_NOTIFY_BIN.expanduser()),)
+
+        self._jobs: dict[str, _JobRecord] = {}
+
+    def _emit_event(self, record: _JobRecord, fields: dict[str, Any]) -> StreamEvent:
+        seq = record.info.last_seq + 1
+        record.info.last_seq = seq
+        event = StreamEvent(
+            seq=seq,
+            job_id=record.info.job_id,
+            timestamp=time.time(),
+            **fields,
+        )
+        record.events.append(event)
+
+        with record.jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(event.model_dump_json(exclude_none=True) + "\n")
+            fh.flush()
+
+        for queue in list(record.subscribers):
+            queue.put_nowait(event)
+
+        return event
+
+    async def start_job(self, job_create: JobCreate) -> JobInfo:
+        """Validate workspace & locks, spawn `AgyProcess`, and run it decoupled."""
+        workspace_path = resolve_safe_path(self.base_dir, job_create.workspace)
+        if not workspace_path.is_dir():
+            raise NotADirectoryError(f"Workspace no existe o no es un directorio: {workspace_path}")
+
+        if job_create.conversation_id:
+            for existing in self._jobs.values():
+                if (
+                    existing.info.conversation_id == job_create.conversation_id
+                    and existing.info.status not in TERMINAL_STATUSES
+                ):
+                    raise ConversationBusyError(
+                        f"La conversación '{job_create.conversation_id}' ya tiene un job activo "
+                        f"({existing.info.job_id})."
+                    )
+
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        info = JobInfo(
+            job_id=job_id,
+            status="pending",
+            prompt=job_create.prompt,
+            workspace=str(workspace_path),
+            conversation_id=job_create.conversation_id,
+            model=job_create.model,
+            effort=job_create.effort,
+            notify_on_finish=job_create.notify_on_finish,
+            created_at=now,
+        )
+
+        process = AgyProcess(
+            prompt=job_create.prompt,
+            workspace=workspace_path,
+            conversation_id=job_create.conversation_id,
+            model=job_create.model,
+            effort=job_create.effort,
+            agy_cmd=self.agy_cmd,
+            presence_dir=self.presence_dir,
+        )
+        await process.start()
+
+        info.status = "running"
+        info.started_at = time.time()
+
+        jsonl_path = self.state_dir / f"{job_id}.jsonl"
+        record = _JobRecord(info=info, process=process, jsonl_path=jsonl_path)
+        self._jobs[job_id] = record
+
+        self._emit_event(
+            record,
+            {
+                "event": "status",
+                "status": "running",
+                "conversation_id": info.conversation_id,
+            },
+        )
+        record.task = asyncio.create_task(self._run_job(record))
+        return record.info.model_copy()
+
+    async def _run_job(self, record: _JobRecord) -> None:
+        last_result_status: str | None = None
+        last_result_error: str | None = None
+
+        try:
+            async for parsed in record.process.iter_events():
+                conv_id = parsed.get("conversation_id")
+                if conv_id and not record.info.conversation_id:
+                    record.info.conversation_id = conv_id
+
+                if parsed.get("event") == "result":
+                    last_result_status = parsed.get("status")
+                    last_result_error = parsed.get("error")
+
+                self._emit_event(record, parsed)
+
+            rc = await record.process.wait()
+            record.info.exit_code = rc
+            record.info.finished_at = time.time()
+
+            if record.cancelled:
+                record.info.status = "cancelled"
+                self._emit_event(
+                    record,
+                    {
+                        "event": "status",
+                        "status": "cancelled",
+                        "conversation_id": record.info.conversation_id,
+                    },
+                )
+            elif rc != 0 or last_result_status == "ERROR":
+                stderr_tail = "\n".join(record.process.stderr_lines[-5:]).strip()
+                err_msg = (
+                    last_result_error
+                    or stderr_tail
+                    or f"agy finalizó con código de salida {rc}"
+                )
+                record.info.status = "error"
+                record.info.error = err_msg
+                self._emit_event(
+                    record,
+                    {
+                        "event": "status",
+                        "status": "error",
+                        "error": err_msg,
+                        "conversation_id": record.info.conversation_id,
+                    },
+                )
+            else:
+                record.info.status = "completed"
+                self._emit_event(
+                    record,
+                    {
+                        "event": "status",
+                        "status": "completed",
+                        "conversation_id": record.info.conversation_id,
+                    },
+                )
+        except (OSError, RuntimeError, ValueError) as exc:
+            record.info.finished_at = time.time()
+            record.info.status = "cancelled" if record.cancelled else "error"
+            record.info.error = str(exc)
+            self._emit_event(
+                record,
+                {
+                    "event": "status",
+                    "status": record.info.status,
+                    "error": str(exc),
+                    "conversation_id": record.info.conversation_id,
+                },
+            )
+        finally:
+            active_subscribers = len(record.subscribers)
+            for queue in list(record.subscribers):
+                queue.put_nowait(None)
+
+            if record.info.status in ("completed", "error") and (
+                record.info.notify_on_finish or active_subscribers == 0
+            ):
+                await self._notify_telegram(record.info)
+
+    async def _notify_telegram(self, info: JobInfo) -> None:
+        """Invoke `notify-telegram` non-blocking when a job completes without clients."""
+        status_label = "completado" if info.status == "completed" else "con error"
+        prompt_preview = info.prompt.strip().replace("\n", " ")[:80]
+        msg = f"🤖 Mewtwo job `{info.job_id[:8]}` {status_label}: {prompt_preview}"
+        if info.error:
+            msg += f"\nError: {info.error[:200]}"
+
+        try:
+            await asyncio.create_subprocess_exec(
+                *self.notify_cmd,
+                msg,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            return
+
+    def get_job(self, job_id: str) -> JobInfo:
+        """Return a snapshot of `job_id`."""
+        record = self._jobs.get(job_id)
+        if record is None:
+            raise KeyError(f"Job '{job_id}' no encontrado")
+        return record.info.model_copy()
+
+    def list_jobs(self) -> list[JobInfo]:
+        """Return snapshots of all known jobs."""
+        return [rec.info.model_copy() for rec in self._jobs.values()]
+
+    def subscriber_count(self, job_id: str) -> int:
+        """Return the number of active subscribers for `job_id`."""
+        record = self._jobs.get(job_id)
+        if record is None:
+            raise KeyError(f"Job '{job_id}' no encontrado")
+        return len(record.subscribers)
+
+    def get_events_since(self, job_id: str, last_seq: int = 0) -> list[StreamEvent]:
+        """Return all persisted/buffered events for `job_id` with `seq > last_seq`."""
+        record = self._jobs.get(job_id)
+        if record is not None:
+            return [ev for ev in record.events if ev.seq > last_seq]
+
+        jsonl_path = self.state_dir / f"{job_id}.jsonl"
+        if not jsonl_path.is_file():
+            raise KeyError(f"Job '{job_id}' no encontrado")
+
+        events: list[StreamEvent] = []
+        with jsonl_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                ev = StreamEvent.model_validate_json(stripped)
+                if ev.seq > last_seq:
+                    events.append(ev)
+        return events
+
+    def subscribe(
+        self, job_id: str, last_seq: int = 0
+    ) -> tuple[list[StreamEvent], asyncio.Queue[StreamEvent | None]]:
+        """Atomically replay missed events (`seq > last_seq`) and subscribe to live ones."""
+        record = self._jobs.get(job_id)
+        if record is None:
+            raise KeyError(f"Job '{job_id}' no encontrado")
+
+        missed = [ev for ev in record.events if ev.seq > last_seq]
+        queue: asyncio.Queue[StreamEvent | None] = asyncio.Queue()
+        if record.info.status in TERMINAL_STATUSES:
+            queue.put_nowait(None)
+        else:
+            record.subscribers.add(queue)
+        return missed, queue
+
+    def unsubscribe(
+        self, job_id: str, queue: asyncio.Queue[StreamEvent | None]
+    ) -> None:
+        """Detach a subscriber queue without affecting the running `agy` process."""
+        record = self._jobs.get(job_id)
+        if record is not None:
+            record.subscribers.discard(queue)
+
+    async def cancel_job(self, job_id: str) -> JobInfo:
+        """Explicitly cancel a running job and terminate its process group."""
+        record = self._jobs.get(job_id)
+        if record is None:
+            raise KeyError(f"Job '{job_id}' no encontrado")
+
+        if record.info.status in TERMINAL_STATUSES:
+            return record.info.model_copy()
+
+        record.cancelled = True
+        await record.process.cancel()
+        if record.task is not None:
+            await record.task
+        return record.info.model_copy()

@@ -1,0 +1,480 @@
+import asyncio
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.runner import (
+    ConversationBusyError,
+    GhosttyLockError,
+    JobCreate,
+    JobManager,
+    normalize_model_and_effort,
+)
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _write_fake_agy(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        """\
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_AGY_MODE", "normal")
+
+if mode == "echo_args":
+    print(json.dumps({"event": "init", "conversation_id": "conv-args", "init": {"args": args}}), flush=True)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-args", "status": "SUCCESS", "response": "ok"}}), flush=True)
+    sys.exit(0)
+
+if mode == "large_output":
+    big_text = "X" * (300 * 1024)  # 300 KB > 64 KB default StreamReader limit
+    print(json.dumps({"event": "init", "conversation_id": "conv-big", "init": {}}), flush=True)
+    print(
+        json.dumps({
+            "event": "step_update",
+            "step_type": "tool",
+            "state": "completed",
+            "tool_name": "read_file",
+            "tool_info": {"name": "read_file", "parameters": {"path": "big.txt"}, "output": big_text},
+        }),
+        flush=True,
+    )
+    print(
+        json.dumps({
+            "event": "result",
+            "result": {"conversation_id": "conv-big", "status": "SUCCESS", "response": "done", "num_turns": 1},
+        }),
+        flush=True,
+    )
+    sys.exit(0)
+
+if mode == "slow_stream":
+    print(json.dumps({"event": "init", "conversation_id": "conv-slow", "init": {}}), flush=True)
+    time.sleep(0.15)
+    print(json.dumps({"event": "step_update", "step_type": "agent_response", "state": "running", "text_delta": "part1"}), flush=True)
+    time.sleep(0.25)
+    print(json.dumps({"event": "step_update", "step_type": "agent_response", "state": "running", "text_delta": "part2"}), flush=True)
+    time.sleep(0.15)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-slow", "status": "SUCCESS", "response": "part1part2"}}), flush=True)
+    sys.exit(0)
+
+if mode == "spawn_child_and_wait":
+    pid_file = os.environ["FAKE_CHILD_PID_FILE"]
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(pid_file, "w", encoding="utf-8") as fh:
+        fh.write(str(child.pid))
+    print(json.dumps({"event": "init", "conversation_id": "conv-cancel", "init": {}}), flush=True)
+    while True:
+        time.sleep(0.5)
+
+if mode == "fail_nonzero":
+    print(json.dumps({"event": "init", "conversation_id": "conv-err", "init": {}}), flush=True)
+    print("boom on stderr", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    return script
+
+
+def _write_fake_notify(tmp_path: Path) -> tuple[Path, Path]:
+    marker = tmp_path / "notify_called.txt"
+    script = tmp_path / "fake_notify.py"
+    script.write_text(
+        f"""\
+import sys
+with open({str(marker)!r}, "a", encoding="utf-8") as fh:
+    fh.write((sys.argv[1] if len(sys.argv) > 1 else "") + "\\n")
+""",
+        encoding="utf-8",
+    )
+    return script, marker
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def test_model_and_effort_normalization_and_validation() -> None:
+    assert normalize_model_and_effort("gemini-4-hydrogen", "high") == (
+        "gemini-4-hydrogen",
+        "high",
+    )
+    assert normalize_model_and_effort("gemini-4-neon-low", "low") == (
+        "gemini-4-neon",
+        "low",
+    )
+    assert normalize_model_and_effort("gemini-4-neon-low", None) == (
+        "gemini-4-neon-low",
+        None,
+    )
+
+    with pytest.raises(ValueError, match="conflicto"):
+        normalize_model_and_effort("gemini-4-neon-low", "high")
+
+    with pytest.raises(ValueError, match="Effort inválido"):
+        normalize_model_and_effort("gemini-4-hydrogen", "ultra")
+
+    job = JobCreate(prompt="Hola", model="claude-opus-5-5-medium", effort="medium")
+    assert job.model == "claude-opus-5-5"
+    assert job.effort == "medium"
+
+    with pytest.raises(ValidationError):
+        JobCreate(prompt="   ")
+
+    with pytest.raises(ValidationError):
+        JobCreate(prompt="Hola", model="gemini-4-neon-low", effort="high")
+
+
+@pytest.mark.anyio
+async def test_manager_handles_large_ndjson_lines_over_256kb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "large_output")
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=state_dir,
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(
+        JobCreate(prompt="Lee big.txt", workspace="workspace", model="gemini-4-hydrogen", effort="medium")
+    )
+    _, queue = manager.subscribe(info.job_id, last_seq=0)
+    while True:
+        ev = await asyncio.wait_for(queue.get(), timeout=5.0)
+        if ev is None:
+            break
+
+    final_info = manager.get_job(info.job_id)
+    assert final_info.status == "completed"
+    assert final_info.conversation_id == "conv-big"
+
+    events = manager.get_events_since(info.job_id, last_seq=0)
+    seqs = [ev.seq for ev in events]
+    assert seqs == list(range(1, len(events) + 1))
+
+    tool_events = [ev for ev in events if ev.step_type == "tool"]
+    assert len(tool_events) == 1
+    assert tool_events[0].tool_info is not None
+    assert len(tool_events[0].tool_info["output"]) == 300 * 1024
+
+
+@pytest.mark.anyio
+async def test_manager_decoupled_execution_and_replay_from_last_seq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_stream")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=state_dir,
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(JobCreate(prompt="Lento", workspace="ws"))
+    missed_initial, queue = manager.subscribe(info.job_id, last_seq=0)
+    seen = list(missed_initial)
+
+    # Receive init + first step_update, then disconnect (unsubscribe)
+    while len(seen) < 3:
+        ev = await asyncio.wait_for(queue.get(), timeout=5.0)
+        assert ev is not None
+        seen.append(ev)
+
+    last_seen_seq = seen[-1].seq
+    manager.unsubscribe(info.job_id, queue)
+    assert manager.subscriber_count(info.job_id) == 0
+
+    # Wait for decoupled job to finish without any active subscriber
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if manager.get_job(info.job_id).status == "completed":
+            break
+        await asyncio.sleep(0.05)
+
+    assert manager.get_job(info.job_id).status == "completed"
+
+    # Reconnect and replay from last_seen_seq
+    replayed, queue2 = manager.subscribe(info.job_id, last_seq=last_seen_seq)
+    sentinel = await asyncio.wait_for(queue2.get(), timeout=1.0)
+    assert sentinel is None
+
+    combined = seen + replayed
+    assert [ev.seq for ev in combined] == list(range(1, len(combined) + 1))
+    assert any(ev.text_delta == "part2" for ev in replayed)
+    assert any(ev.event == "result" and ev.response == "part1part2" for ev in replayed)
+
+    # Fresh JobManager instance can also replay from persisted JSONL on disk
+    fresh_manager = JobManager(base_dir=tmp_path, state_dir=state_dir, presence_dir=presence_dir)
+    disk_replayed = fresh_manager.get_events_since(info.job_id, last_seq=last_seen_seq)
+    assert [ev.seq for ev in disk_replayed] == [ev.seq for ev in replayed]
+
+
+@pytest.mark.anyio
+async def test_manager_detects_active_ghostty_lock_and_ignores_stale_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "echo_args")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    # 1) Stale 0-byte lock file should NOT block
+    stale_conv = "stale-conv-123"
+    (presence_dir / f"{stale_conv}.lock").write_text("", encoding="utf-8")
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+    info = await manager.start_job(
+        JobCreate(prompt="hola", workspace="ws", conversation_id=stale_conv)
+    )
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+        pass
+    assert manager.get_job(info.job_id).status == "completed"
+
+    # 2) Active flock held by another process MUST raise GhosttyLockError
+    active_conv = "active-conv-456"
+    active_lock = presence_dir / f"{active_conv}.lock"
+    locker = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        (
+            "import fcntl, sys, time; "
+            "f = open(sys.argv[1], 'w'); "
+            "fcntl.flock(f, fcntl.LOCK_EX); "
+            "print('LOCKED', flush=True); "
+            "time.sleep(30)"
+        ),
+        str(active_lock),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert locker.stdout is not None
+        ready = await asyncio.wait_for(locker.stdout.readline(), timeout=3.0)
+        assert b"LOCKED" in ready
+
+        with pytest.raises(GhosttyLockError):
+            await manager.start_job(
+                JobCreate(prompt="hola", workspace="ws", conversation_id=active_conv)
+            )
+    finally:
+        locker.terminate()
+        await locker.wait()
+
+
+@pytest.mark.anyio
+async def test_manager_cancel_terminates_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_AGY_MODE", "spawn_child_and_wait")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file))
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+    info = await manager.start_job(JobCreate(prompt="wait", workspace="ws"))
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not pid_file.exists():
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert _is_pid_alive(child_pid)
+
+    cancelled_info = await manager.cancel_job(info.job_id)
+    assert cancelled_info.status == "cancelled"
+
+    # Give kernel a moment to reap child
+    for _ in range(20):
+        if not _is_pid_alive(child_pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not _is_pid_alive(child_pid)
+
+    events = manager.get_events_since(info.job_id, last_seq=0)
+    assert events[-1].event == "status"
+    assert events[-1].status == "cancelled"
+
+
+@pytest.mark.anyio
+async def test_manager_invokes_notify_telegram_based_on_subscribers_and_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    fake_notify, marker = _write_fake_notify(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_stream")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, str(fake_notify)),
+    )
+
+    # Case 1: Active subscriber + notify_on_finish=False -> NO notification
+    job1 = await manager.start_job(
+        JobCreate(prompt="with sub", workspace="ws", notify_on_finish=False)
+    )
+    _, q1 = manager.subscribe(job1.job_id, last_seq=0)
+    while await asyncio.wait_for(q1.get(), timeout=5.0) is not None:
+        pass
+    await asyncio.sleep(0.1)
+    assert not marker.exists()
+
+    # Case 2: 0 subscribers -> notification triggered
+    job2 = await manager.start_job(
+        JobCreate(prompt="no sub", workspace="ws", notify_on_finish=False)
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not marker.exists():
+        await asyncio.sleep(0.05)
+    assert marker.exists()
+    content = marker.read_text(encoding="utf-8")
+    assert job2.job_id[:8] in content
+
+    # Case 3: Active subscriber + notify_on_finish=True -> notification triggered
+    marker.unlink()
+    job3 = await manager.start_job(
+        JobCreate(prompt="force notify", workspace="ws", notify_on_finish=True)
+    )
+    _, q3 = manager.subscribe(job3.job_id, last_seq=0)
+    while await asyncio.wait_for(q3.get(), timeout=5.0) is not None:
+        pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not marker.exists():
+        await asyncio.sleep(0.05)
+    assert marker.exists()
+    assert job3.job_id[:8] in marker.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+async def test_manager_rejects_escaped_workspace_and_busy_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_stream")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    with pytest.raises(PermissionError):
+        await manager.start_job(JobCreate(prompt="escape", workspace="../../etc"))
+
+    job = await manager.start_job(
+        JobCreate(prompt="first", workspace="ws", conversation_id="conv-busy")
+    )
+    try:
+        with pytest.raises(ConversationBusyError):
+            await manager.start_job(
+                JobCreate(prompt="second", workspace="ws", conversation_id="conv-busy")
+            )
+    finally:
+        await manager.cancel_job(job.job_id)
+
+
+@pytest.mark.anyio
+async def test_manager_handles_nonzero_exit_and_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "fail_nonzero")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(JobCreate(prompt="fail", workspace="ws"))
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+        pass
+
+    final_info = manager.get_job(info.job_id)
+    assert final_info.status == "error"
+    assert final_info.exit_code == 2
+    assert final_info.error is not None
+    assert "boom on stderr" in final_info.error
