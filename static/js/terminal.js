@@ -146,8 +146,12 @@
       typeof window.FitAddon.FitAddon === "function";
 
     if (!hasXterm) {
+      if (btnReconnect) {
+        btnReconnect.disabled = true;
+      }
       const fallback = document.createElement("div");
       fallback.className = "panel-alert";
+      fallback.setAttribute("role", "alert");
       fallback.textContent =
         "No se pudo cargar xterm.js (sin conexión al CDN o bloqueado). Verifica tu conexión y recarga la página.";
       root.appendChild(fallback);

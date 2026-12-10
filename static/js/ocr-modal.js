@@ -843,6 +843,13 @@
       throw new Error("El monto USD debe ser mayor a 0.");
     }
 
+    if (g.monto_bs !== null && (!Number.isFinite(g.monto_bs) || g.monto_bs < 0)) {
+      throw new Error("El monto Bs debe ser mayor o igual a 0.");
+    }
+    if (g.tasa_bcv !== null && (!Number.isFinite(g.tasa_bcv) || g.tasa_bcv <= 0)) {
+      throw new Error("La tasa BCV debe ser mayor a 0.");
+    }
+
     return {
       draft_id: state.draftId,
       mode: "gasto_general",
@@ -888,11 +895,13 @@
 
       if (res.ok) {
         const data = await res.json();
+        const confirmedId = String(data.draft_id || state.draftId);
         isConfirming = false;
+        state = null;
         renderSimpleMessageModal(
           "Factura Confirmada",
           "Borrador " +
-            String(data.draft_id || state.draftId) +
+            confirmedId +
             " registrado exitosamente en La Parada del Sabor.",
           false
         );

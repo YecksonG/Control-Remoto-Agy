@@ -405,7 +405,15 @@
       showError("Error de red al controlar " + unit + ".");
     } finally {
       inFlightUnits.delete(unit);
-      await loadServices();
+      try {
+        await loadServices();
+      } catch (err) {
+        if (errorBanner && errorBanner.classList.contains("hidden")) {
+          showError(
+            err && err.message ? err.message : "Error al recargar servicios."
+          );
+        }
+      }
     }
   }
 
