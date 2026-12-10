@@ -4,6 +4,7 @@ import re
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from typing import Self
 
 import pytest
 from fastapi.testclient import TestClient
@@ -211,6 +212,7 @@ def test_session_token_creation_and_verification() -> None:
     assert verify_session_token(token, secret) is True
     assert verify_session_token(token, "wrong-secret") is False
     assert verify_session_token(token + "tamper", secret) is False
+    assert verify_session_token("café.deadbeef", secret) is False
     assert verify_session_token(None, secret) is False
 
     expired = create_session_token(secret, ttl_seconds=-10)
@@ -348,3 +350,88 @@ def test_notify_telegram_has_no_hardcoded_token_and_reads_env(
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "override-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "999999")
     assert mod.load_telegram_config() == ("override-token", "999999")
+
+
+def test_rate_limiter_resets_after_lockout_expiry() -> None:
+    from app.auth import LoginRateLimiter
+
+    limiter = LoginRateLimiter(max_attempts=2, lockout_seconds=60)
+    assert limiter.record_failure("10.0.0.1", now=100.0) == (False, 1)
+    assert limiter.record_failure("10.0.0.1", now=101.0) == (True, 2)
+    assert limiter.check_locked("10.0.0.1", now=120.0) == (True, 41)
+    # After expiry, calling record_failure directly resets the old lockout count
+    assert limiter.record_failure("10.0.0.1", now=162.0) == (False, 1)
+    assert limiter.check_locked("10.0.0.1", now=162.0) == (False, 0)
+
+
+def test_send_lockout_alert_spawns_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from app import auth
+
+    out_file = tmp_path / "alert.txt"
+    fake_bin = tmp_path / "notify-telegram"
+    fake_bin.write_text(
+        f"#!/bin/sh\nprintf '%s' \"$1\" > {out_file}\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(auth, "NOTIFY_TELEGRAM_BIN", fake_bin)
+
+    auth.send_lockout_alert("192.0.2.10")
+    for _ in range(30):
+        if out_file.is_file():
+            break
+        time.sleep(0.05)
+
+    assert out_file.is_file()
+    content = out_file.read_text(encoding="utf-8")
+    assert "192.0.2.10" in content
+    assert str(LOCKOUT_SECONDS) in content
+
+
+def test_notify_telegram_send_file_reads_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    script_path = Path("/home/yg/.local/bin/notify-telegram")
+    loader = SourceFileLoader("notify_telegram_file_mod", str(script_path))
+    spec = spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = module_from_spec(spec)
+    loader.exec_module(mod)
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("MEWTWO_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "env-token-for-file")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "555666")
+
+    sample = tmp_path / "hello.txt"
+    sample.write_text("hello mewtwo", encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"ok": True}).encode("utf-8")
+
+    def _fake_urlopen(req: object, timeout: int = 30) -> _FakeResp:
+        captured["url"] = getattr(req, "full_url", "")
+        captured["data"] = getattr(req, "data", b"")
+        return _FakeResp()
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+    res = mod.send_file(str(sample), caption="test caption")
+    assert res == {"ok": True}
+    assert "env-token-for-file/sendDocument" in str(captured["url"])
+    assert isinstance(captured["data"], (bytes, bytearray))
+    assert b"hello mewtwo" in bytes(captured["data"])

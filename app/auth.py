@@ -88,9 +88,14 @@ def verify_session_token(token: str | None, secret: str) -> bool:
         return False
 
     encoded, sig = token.split(".", 1)
+    try:
+        encoded_bytes = encoded.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+
     expected_sig = hmac.new(
         secret.encode("utf-8"),
-        encoded.encode("ascii"),
+        encoded_bytes,
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(sig, expected_sig):
@@ -106,7 +111,7 @@ def verify_session_token(token: str | None, secret: str) -> bool:
     if not isinstance(payload, dict):
         return False
     exp = payload.get("exp", 0)
-    if not isinstance(exp, (int, float)):
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return False
     return exp > time.time()
 
@@ -143,6 +148,9 @@ class LoginRateLimiter:
     def record_failure(self, ip: str, now: float | None = None) -> tuple[bool, int]:
         current = time.monotonic() if now is None else now
         state = self._attempts.setdefault(ip, _AttemptState())
+        if state.locked_until > 0.0 and state.locked_until <= current:
+            state.failures = 0
+            state.locked_until = 0.0
         state.failures += 1
         if state.failures >= self.max_attempts:
             state.locked_until = current + self.lockout_seconds
