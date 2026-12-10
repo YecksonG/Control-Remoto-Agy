@@ -93,8 +93,13 @@ if mode == "interleaved_raw_and_result_error":
     sys.exit(0)
 
 if mode == "huge_line":
+    pid_file = os.environ.get("FAKE_HUGE_PID_FILE")
+    if pid_file:
+        with open(pid_file, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
     print(json.dumps({"event": "init", "conversation_id": "conv-huge", "init": {}}), flush=True)
     print("Y" * (17 * 1024 * 1024), flush=True)  # > 16 MB STREAM_READER_LIMIT
+    time.sleep(60)
     sys.exit(0)
 
 sys.exit(0)
@@ -545,7 +550,9 @@ async def test_manager_handles_limit_overrun_without_getting_stuck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_agy = _write_fake_agy(tmp_path)
+    pid_file = tmp_path / "huge.pid"
     monkeypatch.setenv("FAKE_AGY_MODE", "huge_line")
+    monkeypatch.setenv("FAKE_HUGE_PID_FILE", str(pid_file))
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -570,6 +577,17 @@ async def test_manager_handles_limit_overrun_without_getting_stuck(
     final_info = manager.get_job(info.job_id)
     assert final_info.status == "error"
     assert final_info.error is not None
+
+    assert pid_file.exists()
+    huge_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert not _is_pid_alive(huge_pid)
+
+    record = manager._jobs[info.job_id]
+    assert record.process.proc is not None
+    assert record.process.proc.returncode is not None
+    assert record.process._stderr_task is not None
+    assert record.process._stderr_task.done()
+
     # Conversation lock in JobManager must be released once job transitions to error
     monkeypatch.setenv("FAKE_AGY_MODE", "echo_args")
     next_info = await manager.start_job(
@@ -579,3 +597,133 @@ async def test_manager_handles_limit_overrun_without_getting_stuck(
     while await asyncio.wait_for(q2.get(), timeout=5.0) is not None:
         pass
     assert manager.get_job(next_info.job_id).status == "completed"
+
+
+@pytest.mark.anyio
+async def test_manager_concurrent_start_job_same_conversation_id_raises_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_stream")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    results = await asyncio.gather(
+        manager.start_job(
+            JobCreate(prompt="first", workspace="ws", conversation_id="conv-race")
+        ),
+        manager.start_job(
+            JobCreate(prompt="second", workspace="ws", conversation_id="conv-race")
+        ),
+        return_exceptions=True,
+    )
+
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    errors = [r for r in results if isinstance(r, BaseException)]
+
+    assert len(successes) == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], ConversationBusyError)
+
+    await manager.cancel_job(successes[0].job_id)
+
+
+@pytest.mark.anyio
+async def test_agy_process_cancel_reaps_stderr_and_proc_on_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.runner.agy_process import AgyProcess
+
+    fake_agy = _write_fake_agy(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Case 1: proc.returncode is already set before cancel()
+    monkeypatch.setenv("FAKE_AGY_MODE", "fail_nonzero")
+    proc1 = AgyProcess(prompt="x", workspace=ws, agy_cmd=(sys.executable, str(fake_agy)))
+    await proc1.start()
+    assert proc1.proc is not None
+    await proc1.proc.wait()
+    assert proc1.proc.returncode == 2
+    await proc1.cancel()
+    assert proc1._stderr_task is not None
+    assert proc1._stderr_task.done()
+    assert "boom on stderr" in proc1.stderr_lines
+
+    # Case 2: os.killpg raises ProcessLookupError before proc.wait() has been called
+    proc2 = AgyProcess(prompt="y", workspace=ws, agy_cmd=(sys.executable, str(fake_agy)))
+    await proc2.start()
+    assert proc2.proc is not None
+    # Wait briefly via polling OS-level wait or just let fake_agy exit, then simulate ProcessLookupError
+    await asyncio.sleep(0.15)
+
+    def _raise_lookup(pid: int, sig: int) -> None:
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", _raise_lookup)
+    await proc2.cancel()
+    assert proc2.proc.returncode == 2
+    assert proc2._stderr_task is not None
+    assert proc2._stderr_task.done()
+
+
+@pytest.mark.anyio
+async def test_manager_task_cancellation_kills_subprocess_and_reaps_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    pid_file = tmp_path / "child_cancel.pid"
+    monkeypatch.setenv("FAKE_AGY_MODE", "spawn_child_and_wait")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file))
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(
+        JobCreate(prompt="wait", workspace="ws", conversation_id="conv-task-cancel")
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not pid_file.exists():
+        await asyncio.sleep(0.05)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert _is_pid_alive(child_pid)
+
+    record = manager._jobs[info.job_id]
+    assert record.task is not None
+    record.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await record.task
+
+    assert manager.get_job(info.job_id).status == "cancelled"
+    assert record.process.proc is not None
+    assert record.process.proc.returncode is not None
+    assert record.process._stderr_task is not None
+    assert record.process._stderr_task.done()
+
+    for _ in range(20):
+        if not _is_pid_alive(child_pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not _is_pid_alive(child_pid)

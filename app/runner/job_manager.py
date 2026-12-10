@@ -98,6 +98,9 @@ class JobManager:
                     )
 
         job_id = uuid.uuid4().hex
+        if not _SAFE_JOB_ID_RE.fullmatch(job_id):
+            raise KeyError(f"Job '{job_id}' no encontrado")
+
         now = time.time()
         info = JobInfo(
             job_id=job_id,
@@ -120,17 +123,19 @@ class JobManager:
             agy_cmd=self.agy_cmd,
             presence_dir=self.presence_dir,
         )
-        await process.start()
-
-        info.status = "running"
-        info.started_at = time.time()
-
-        if not _SAFE_JOB_ID_RE.fullmatch(job_id):
-            raise KeyError(f"Job '{job_id}' no encontrado")
-
         jsonl_path = self.state_dir / f"{job_id}.jsonl"
         record = _JobRecord(info=info, process=process, jsonl_path=jsonl_path)
         self._jobs[job_id] = record
+
+        try:
+            await process.start()
+        except BaseException:
+            self._jobs.pop(job_id, None)
+            await process.cancel()
+            raise
+
+        info.status = "running"
+        info.started_at = time.time()
 
         self._emit_event(
             record,
@@ -202,6 +207,9 @@ class JobManager:
                     },
                 )
         except asyncio.CancelledError:
+            await record.process.cancel()
+            if record.process.proc is not None:
+                record.info.exit_code = record.process.proc.returncode
             record.info.finished_at = time.time()
             record.info.status = "cancelled"
             self._emit_event(
@@ -214,6 +222,9 @@ class JobManager:
             )
             raise
         except (OSError, RuntimeError, ValueError, asyncio.LimitOverrunError) as exc:
+            await record.process.cancel()
+            if record.process.proc is not None:
+                record.info.exit_code = record.process.proc.returncode
             record.info.finished_at = time.time()
             record.info.status = "cancelled" if record.cancelled else "error"
             record.info.error = str(exc)

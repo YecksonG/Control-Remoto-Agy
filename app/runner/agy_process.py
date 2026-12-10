@@ -246,22 +246,23 @@ class AgyProcess:
         """Terminate the entire process group cleanly (`SIGTERM` -> `SIGKILL`)."""
         self._cancelled = True
         proc = self.proc
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
 
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
-        except TimeoutError:
+        if proc.returncode is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
-                pass
-            await proc.wait()
+                await proc.wait()
+            else:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+                except TimeoutError:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
 
-        if self._stderr_task is not None and not self._stderr_task.done():
+        if self._stderr_task is not None:
             await self._stderr_task
