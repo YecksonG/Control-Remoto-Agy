@@ -1,0 +1,14 @@
+[Unit]
+Description=Mewtwo Control Remoto V2 Backend (Antigravity Web Copilot)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/yg/Documents/Desarrollo/Control-Remoto-Agy
+EnvironmentFile=%h/.config/antigravity/mewtwo.env
+ExecStart=/home/yg/Documents/Desarrollo/Control-Remoto-Agy/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 7682
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
