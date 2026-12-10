@@ -1,14 +1,115 @@
-from fastapi import FastAPI
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    status,
+)
+from pydantic import BaseModel
 
+from app.auth import (
+    LOCKOUT_SECONDS,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    create_session_token,
+    get_client_ip,
+    rate_limiter,
+    require_auth,
+    require_ws_auth,
+    send_lockout_alert,
+    verify_pin,
+)
 from app.config import get_settings
 
 app = FastAPI(title="Mewtwo Control Remoto V2")
+
+
+class LoginRequest(BaseModel):
+    pin: str
 
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     """Liveness check endpoint."""
     return {"status": "ok"}
+
+
+@app.post("/api/auth/login")
+async def login(
+    payload: LoginRequest, request: Request, response: Response
+) -> dict[str, str]:
+    """Authenticate with PIN, enforcing per-IP rate limits and issuing HttpOnly cookie."""
+    ip = get_client_ip(request)
+    locked, retry_after = rate_limiter.check_locked(ip)
+    if locked:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos fallidos. Intenta más tarde.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    settings = get_settings()
+    if not settings.pin_hash or not settings.session_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación no configurada",
+        )
+
+    if not verify_pin(payload.pin, settings.pin_hash, settings.pin_salt):
+        newly_locked, _ = rate_limiter.record_failure(ip)
+        if newly_locked:
+            send_lockout_alert(ip)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Demasiados intentos fallidos. Intenta más tarde.",
+                headers={"Retry-After": str(LOCKOUT_SECONDS)},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="PIN incorrecto",
+        )
+
+    rate_limiter.record_success(ip)
+    token = create_session_token(settings.session_secret)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        path="/",
+    )
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/logout")
+async def logout(response: Response) -> dict[str, str]:
+    """Clear the session cookie."""
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=True,
+        samesite="strict",
+        path="/",
+    )
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+async def auth_me(user: str = Depends(require_auth)) -> dict[str, str | bool]:
+    """Return current authenticated session info."""
+    return {"authenticated": True, "user": user}
+
+
+@app.websocket("/ws/ping")
+async def ws_ping(websocket: WebSocket, user: str = Depends(require_ws_auth)) -> None:
+    """Protected WebSocket liveness endpoint."""
+    await websocket.accept()
+    await websocket.send_json({"status": "ok", "user": user})
+    await websocket.close()
 
 
 if __name__ == "__main__":

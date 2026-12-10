@@ -30,20 +30,36 @@ class Settings:
     port: int
     base_dir: Path
     env_file: Path
+    pin_hash: str = ""
+    pin_salt: str = ""
+    session_secret: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    sabor_base_url: str = ""
+    remote_api_secret: str = ""
 
 
 def get_settings() -> Settings:
     """Build runtime settings from environment variables and optional env file."""
-    env_file = Path(os.getenv("MEWTWO_ENV_FILE", str(DEFAULT_ENV_FILE))).expanduser()
+    env_file_raw = os.getenv("MEWTWO_ENV_FILE") or str(DEFAULT_ENV_FILE)
+    env_file = Path(env_file_raw).expanduser()
     load_env_file(env_file)
 
-    host = os.getenv("MEWTWO_HOST", "127.0.0.1")
-    port = int(os.getenv("MEWTWO_PORT", "7682"))
-    base_dir = Path(os.getenv("MEWTWO_BASE_DIR", str(Path.cwd()))).expanduser().resolve()
+    host = os.getenv("MEWTWO_HOST") or "127.0.0.1"
+    port = int(os.getenv("MEWTWO_PORT") or "7682")
+    base_dir_raw = os.getenv("MEWTWO_BASE_DIR") or str(Path.cwd())
+    base_dir = Path(base_dir_raw).expanduser().resolve()
 
     return Settings(
         host=host,
         port=port,
         base_dir=base_dir,
         env_file=env_file,
+        pin_hash=os.getenv("MEWTWO_PIN_HASH") or "",
+        pin_salt=os.getenv("MEWTWO_PIN_SALT") or "",
+        session_secret=os.getenv("MEWTWO_SESSION_SECRET") or "",
+        telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or "",
+        telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID") or "",
+        sabor_base_url=os.getenv("SABOR_BASE_URL") or "",
+        remote_api_secret=os.getenv("REMOTE_API_SECRET") or "",
     )
