@@ -86,6 +86,17 @@ if mode == "fail_nonzero":
     print("boom on stderr", file=sys.stderr, flush=True)
     sys.exit(2)
 
+if mode == "interleaved_raw_and_result_error":
+    print("WARN: non-json debug line", flush=True)
+    print(json.dumps({"event": "init", "conversation_id": "conv-raw", "init": {}}), flush=True)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-raw", "status": "ERROR", "error": "quota exceeded"}}), flush=True)
+    sys.exit(0)
+
+if mode == "huge_line":
+    print(json.dumps({"event": "init", "conversation_id": "conv-huge", "init": {}}), flush=True)
+    print("Y" * (17 * 1024 * 1024), flush=True)  # > 16 MB STREAM_READER_LIMIT
+    sys.exit(0)
+
 sys.exit(0)
 """,
         encoding="utf-8",
@@ -122,6 +133,10 @@ def test_model_and_effort_normalization_and_validation() -> None:
     )
     assert normalize_model_and_effort("gemini-4-neon-low", "low") == (
         "gemini-4-neon",
+        "low",
+    )
+    assert normalize_model_and_effort("GEMINI-4-NEON-LOW", "low") == (
+        "GEMINI-4-NEON",
         "low",
     )
     assert normalize_model_and_effort("gemini-4-neon-low", None) == (
@@ -478,3 +493,89 @@ async def test_manager_handles_nonzero_exit_and_stderr(
     assert final_info.exit_code == 2
     assert final_info.error is not None
     assert "boom on stderr" in final_info.error
+
+
+@pytest.mark.anyio
+async def test_manager_rejects_job_id_path_traversal(tmp_path: Path) -> None:
+    escape_file = tmp_path / "secret.jsonl"
+    escape_file.write_text('{"seq":1,"job_id":"x","event":"init","timestamp":1.0}\n', encoding="utf-8")
+
+    state_dir = tmp_path / "state"
+    manager = JobManager(base_dir=tmp_path, state_dir=state_dir)
+
+    with pytest.raises(KeyError):
+        manager.get_events_since("../secret", last_seq=0)
+
+
+@pytest.mark.anyio
+async def test_manager_handles_interleaved_raw_lines_and_result_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "interleaved_raw_and_result_error")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(JobCreate(prompt="raw", workspace="ws"))
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+        pass
+
+    final_info = manager.get_job(info.job_id)
+    assert final_info.status == "error"
+    assert final_info.exit_code == 0
+    assert final_info.error == "quota exceeded"
+    events = manager.get_events_since(info.job_id, last_seq=0)
+    assert any(ev.event == "raw" and ev.text_delta == "WARN: non-json debug line" for ev in events)
+
+
+@pytest.mark.anyio
+async def test_manager_handles_limit_overrun_without_getting_stuck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "huge_line")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    info = await manager.start_job(
+        JobCreate(prompt="huge", workspace="ws", conversation_id="conv-huge")
+    )
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=10.0) is not None:
+        pass
+
+    final_info = manager.get_job(info.job_id)
+    assert final_info.status == "error"
+    assert final_info.error is not None
+    # Conversation lock in JobManager must be released once job transitions to error
+    monkeypatch.setenv("FAKE_AGY_MODE", "echo_args")
+    next_info = await manager.start_job(
+        JobCreate(prompt="retry", workspace="ws", conversation_id="conv-huge")
+    )
+    _, q2 = manager.subscribe(next_info.job_id, last_seq=0)
+    while await asyncio.wait_for(q2.get(), timeout=5.0) is not None:
+        pass
+    assert manager.get_job(next_info.job_id).status == "completed"

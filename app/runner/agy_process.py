@@ -143,7 +143,7 @@ def parse_stream_json_line(raw_line: str) -> dict[str, Any]:
             "duration_seconds": res.get("duration_seconds"),
             "num_turns": res.get("num_turns"),
             "usage": res.get("usage") if isinstance(res.get("usage"), dict) else None,
-            "error": res.get("error"),
+            "error": res.get("error") or data.get("error"),
         }
 
     return {

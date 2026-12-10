@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
 import time
 import uuid
 from collections.abc import Sequence
@@ -15,6 +17,7 @@ from app.security import resolve_safe_path
 DEFAULT_STATE_DIR = Path("~/.local/state/mewtwo/jobs")
 DEFAULT_NOTIFY_BIN = Path("~/.local/bin/notify-telegram")
 TERMINAL_STATUSES = frozenset({"completed", "error", "cancelled"})
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class ConversationBusyError(RuntimeError):
@@ -55,6 +58,7 @@ class JobManager:
             self.notify_cmd = (str(DEFAULT_NOTIFY_BIN.expanduser()),)
 
         self._jobs: dict[str, _JobRecord] = {}
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     def _emit_event(self, record: _JobRecord, fields: dict[str, Any]) -> StreamEvent:
         seq = record.info.last_seq + 1
@@ -120,6 +124,9 @@ class JobManager:
 
         info.status = "running"
         info.started_at = time.time()
+
+        if not _SAFE_JOB_ID_RE.fullmatch(job_id):
+            raise KeyError(f"Job '{job_id}' no encontrado")
 
         jsonl_path = self.state_dir / f"{job_id}.jsonl"
         record = _JobRecord(info=info, process=process, jsonl_path=jsonl_path)
@@ -194,7 +201,19 @@ class JobManager:
                         "conversation_id": record.info.conversation_id,
                     },
                 )
-        except (OSError, RuntimeError, ValueError) as exc:
+        except asyncio.CancelledError:
+            record.info.finished_at = time.time()
+            record.info.status = "cancelled"
+            self._emit_event(
+                record,
+                {
+                    "event": "status",
+                    "status": "cancelled",
+                    "conversation_id": record.info.conversation_id,
+                },
+            )
+            raise
+        except (OSError, RuntimeError, ValueError, asyncio.LimitOverrunError) as exc:
             record.info.finished_at = time.time()
             record.info.status = "cancelled" if record.cancelled else "error"
             record.info.error = str(exc)
@@ -226,7 +245,7 @@ class JobManager:
             msg += f"\nError: {info.error[:200]}"
 
         try:
-            await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *self.notify_cmd,
                 msg,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -235,6 +254,15 @@ class JobManager:
             )
         except FileNotFoundError:
             return
+
+        reap_task = asyncio.create_task(self._reap_subprocess(proc))
+        self._background_tasks.add(reap_task)
+        reap_task.add_done_callback(self._background_tasks.discard)
+
+    @staticmethod
+    async def _reap_subprocess(proc: asyncio.subprocess.Process) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=30.0)
 
     def get_job(self, job_id: str) -> JobInfo:
         """Return a snapshot of `job_id`."""
@@ -259,6 +287,9 @@ class JobManager:
         record = self._jobs.get(job_id)
         if record is not None:
             return [ev for ev in record.events if ev.seq > last_seq]
+
+        if not _SAFE_JOB_ID_RE.fullmatch(job_id):
+            raise KeyError(f"Job '{job_id}' no encontrado")
 
         jsonl_path = self.state_dir / f"{job_id}.jsonl"
         if not jsonl_path.is_file():

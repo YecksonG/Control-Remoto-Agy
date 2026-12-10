@@ -39,9 +39,10 @@ def normalize_model_and_effort(
 
     detected_suffix: str | None = None
     base_model = clean_model
+    lower_model = clean_model.lower()
     for candidate_suffix in VALID_EFFORTS:
         token = f"-{candidate_suffix}"
-        if clean_model.endswith(token) and len(clean_model) > len(token):
+        if lower_model.endswith(token) and len(clean_model) > len(token):
             detected_suffix = candidate_suffix
             base_model = clean_model[: -len(token)]
             break
