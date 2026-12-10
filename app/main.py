@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import (
     Depends,
@@ -10,6 +11,8 @@ from fastapi import (
     WebSocket,
     status,
 )
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.auth import (
@@ -45,10 +48,39 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await manager.shutdown()
 
 
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
 app = FastAPI(title="Mewtwo Control Remoto V2", lifespan=lifespan)
 app.include_router(runner_router)
 app.include_router(system_router)
 app.include_router(invoices_router)
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def index_page() -> FileResponse:
+    """Serve the mobile-first PWA shell."""
+    return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+
+@app.get("/manifest.json", include_in_schema=False)
+async def pwa_manifest() -> FileResponse:
+    """Serve the PWA web app manifest."""
+    return FileResponse(
+        STATIC_DIR / "manifest.json",
+        media_type="application/manifest+json",
+    )
+
+
+@app.get("/service-worker.js", include_in_schema=False)
+async def pwa_service_worker() -> FileResponse:
+    """Serve the PWA service worker with no-cache headers."""
+    return FileResponse(
+        STATIC_DIR / "service-worker.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 class LoginRequest(BaseModel):
