@@ -134,6 +134,22 @@ class JobManager:
             await process.cancel()
             raise
 
+        if record.cancelled:
+            await process.cancel()
+            if process.proc is not None:
+                info.exit_code = process.proc.returncode
+            info.finished_at = time.time()
+            info.status = "cancelled"
+            self._emit_event(
+                record,
+                {
+                    "event": "status",
+                    "status": "cancelled",
+                    "conversation_id": info.conversation_id,
+                },
+            )
+            return record.info.model_copy()
+
         info.status = "running"
         info.started_at = time.time()
 
@@ -221,7 +237,7 @@ class JobManager:
                 },
             )
             raise
-        except (OSError, RuntimeError, ValueError, asyncio.LimitOverrunError) as exc:
+        except Exception as exc:  # noqa: BLE001
             await record.process.cancel()
             if record.process.proc is not None:
                 record.info.exit_code = record.process.proc.returncode

@@ -727,3 +727,115 @@ async def test_manager_task_cancellation_kills_subprocess_and_reaps_stderr(
             break
         await asyncio.sleep(0.05)
     assert not _is_pid_alive(child_pid)
+
+
+@pytest.mark.anyio
+async def test_manager_start_job_rollback_on_startup_failure_leaves_no_stale_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    monkeypatch.setenv("FAKE_AGY_MODE", "echo_args")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    # Hold an active flock so process.start() raises GhosttyLockError
+    conv_id = "conv-rollback"
+    lock_path = presence_dir / f"{conv_id}.lock"
+    locker = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        (
+            "import fcntl, sys, time; "
+            "f = open(sys.argv[1], 'w'); "
+            "fcntl.flock(f, fcntl.LOCK_EX); "
+            "print('LOCKED', flush=True); "
+            "time.sleep(30)"
+        ),
+        str(lock_path),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert locker.stdout is not None
+        ready = await asyncio.wait_for(locker.stdout.readline(), timeout=3.0)
+        assert b"LOCKED" in ready
+
+        manager = JobManager(
+            base_dir=tmp_path,
+            state_dir=tmp_path / "state",
+            presence_dir=presence_dir,
+            agy_cmd=(sys.executable, str(fake_agy)),
+            notify_cmd=(sys.executable, "-c", "pass"),
+        )
+
+        with pytest.raises(GhosttyLockError):
+            await manager.start_job(
+                JobCreate(prompt="blocked", workspace="ws", conversation_id=conv_id)
+            )
+        assert manager.list_jobs() == []
+    finally:
+        locker.terminate()
+        await locker.wait()
+
+    # Once lock is released, starting a job on the same conversation_id must succeed
+    info = await manager.start_job(
+        JobCreate(prompt="unblocked", workspace="ws", conversation_id=conv_id)
+    )
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+        pass
+    assert manager.get_job(info.job_id).status == "completed"
+
+
+@pytest.mark.anyio
+async def test_manager_reaps_subprocess_on_unexpected_exception_in_run_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_agy(tmp_path)
+    pid_file = tmp_path / "unexpected.pid"
+    monkeypatch.setenv("FAKE_AGY_MODE", "spawn_child_and_wait")
+    monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(pid_file))
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    presence_dir = tmp_path / "presence"
+    presence_dir.mkdir()
+
+    manager = JobManager(
+        base_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        presence_dir=presence_dir,
+        agy_cmd=(sys.executable, str(fake_agy)),
+        notify_cmd=(sys.executable, "-c", "pass"),
+    )
+
+    orig_emit = manager._emit_event
+
+    def _boom_on_init(record: object, fields: dict[str, object]) -> object:
+        if fields.get("event") == "init":
+            raise KeyError("unexpected boom")
+        return orig_emit(record, fields)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(manager, "_emit_event", _boom_on_init)
+
+    info = await manager.start_job(
+        JobCreate(prompt="wait", workspace="ws", conversation_id="conv-unexpected")
+    )
+    _, q = manager.subscribe(info.job_id, last_seq=0)
+    while await asyncio.wait_for(q.get(), timeout=5.0) is not None:
+        pass
+
+    final_info = manager.get_job(info.job_id)
+    assert final_info.status == "error"
+    assert final_info.error is not None
+    assert "unexpected boom" in final_info.error
+
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    for _ in range(20):
+        if not _is_pid_alive(child_pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not _is_pid_alive(child_pid)
