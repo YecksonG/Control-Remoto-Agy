@@ -95,9 +95,18 @@ class VaultBrowser:
                     != str(base_resolved)
                 ):
                     continue
+                if not resolved_file.is_file():
+                    continue
 
-                rel_str = file_path.relative_to(base_resolved).as_posix()
-                if is_sensitive_text(rel_str):
+                rel_unresolved = file_path.relative_to(base_resolved)
+                rel_resolved = resolved_file.relative_to(base_resolved)
+                rel_str = rel_unresolved.as_posix()
+                if (
+                    has_hidden_part(rel_unresolved)
+                    or has_hidden_part(rel_resolved)
+                    or is_sensitive_text(rel_str)
+                    or is_sensitive_text(rel_resolved.as_posix())
+                ):
                     continue
 
                 try:

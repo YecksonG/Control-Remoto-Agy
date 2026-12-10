@@ -48,6 +48,15 @@ def _is_antigravity_config(rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
+def _has_denylisted_parts(parts: tuple[str, ...]) -> bool:
+    for part in parts:
+        if part in DENYLISTED_DIR_NAMES:
+            return True
+        if _is_env_filename(part) or _is_pin_hash_name(part):
+            return True
+    return _is_antigravity_config(parts)
+
+
 def is_denylisted(
     resolved_path: Path,
     files_root: Path,
@@ -60,14 +69,7 @@ def is_denylisted(
     except ValueError:
         return True
 
-    parts = rel_root.parts
-    for part in parts:
-        if part in DENYLISTED_DIR_NAMES:
-            return True
-        if _is_env_filename(part) or _is_pin_hash_name(part):
-            return True
-
-    if _is_antigravity_config(parts):
+    if _has_denylisted_parts(rel_root.parts):
         return True
 
     if vault_dir is not None:
@@ -110,7 +112,9 @@ class FileDownloader:
     def _list_sync(self, path: str) -> dict[str, Any]:
         root_resolved = self.files_root.resolve()
         resolved = resolve_safe_path(root_resolved, path or "")
-        if is_denylisted(resolved, root_resolved, self.vault_dir):
+        if _has_denylisted_parts(Path(path).parts) or is_denylisted(
+            resolved, root_resolved, self.vault_dir
+        ):
             raise PermissionError("Ruta bloqueada por política de seguridad")
         if not resolved.exists():
             raise FileNotFoundError(f"Ruta no encontrada: {path}")
@@ -128,7 +132,9 @@ class FileDownloader:
                 != str(root_resolved)
             ):
                 continue
-            if is_denylisted(entry_resolved, root_resolved, self.vault_dir):
+            if is_denylisted(entry, root_resolved, self.vault_dir) or is_denylisted(
+                entry_resolved, root_resolved, self.vault_dir
+            ):
                 continue
 
             try:
@@ -182,7 +188,11 @@ class FileDownloader:
                             != str(root_resolved)
                         ):
                             continue
-                        if is_denylisted(cand_resolved, root_resolved, self.vault_dir):
+                        if is_denylisted(
+                            cand_dir, root_resolved, self.vault_dir
+                        ) or is_denylisted(
+                            cand_resolved, root_resolved, self.vault_dir
+                        ):
                             continue
                         kept_dirs.append(d)
                     dirs[:] = kept_dirs
@@ -198,7 +208,11 @@ class FileDownloader:
                             != str(root_resolved)
                         ):
                             continue
-                        if is_denylisted(file_resolved, root_resolved, self.vault_dir):
+                        if is_denylisted(
+                            file_path, root_resolved, self.vault_dir
+                        ) or is_denylisted(
+                            file_resolved, root_resolved, self.vault_dir
+                        ):
                             continue
                         if not file_path.is_file():
                             continue
@@ -216,7 +230,11 @@ class FileDownloader:
             raise ValueError("La ruta de descarga es obligatoria")
         root_resolved = self.files_root.resolve()
         resolved = resolve_safe_path(root_resolved, path)
-        if is_denylisted(resolved, root_resolved, self.vault_dir):
+        if resolved == root_resolved:
+            raise ValueError("No se permite descargar el directorio raíz completo")
+        if _has_denylisted_parts(Path(path).parts) or is_denylisted(
+            resolved, root_resolved, self.vault_dir
+        ):
             raise PermissionError("Acceso denegado a ruta sensible")
         if not resolved.exists():
             raise FileNotFoundError(f"Archivo o carpeta no encontrado: {path}")

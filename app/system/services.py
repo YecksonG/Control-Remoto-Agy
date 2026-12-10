@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -20,7 +21,9 @@ class ServiceCommandError(RuntimeError):
     """Raised when an allowlisted systemctl command fails."""
 
 
-async def default_service_runner(cmd: list[str]) -> tuple[int, str, str]:
+async def default_service_runner(
+    cmd: list[str], timeout: float = DEFAULT_COMMAND_TIMEOUT
+) -> tuple[int, str, str]:
     """Execute a command asynchronously without a shell and return `(rc, stdout, stderr)`."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -30,10 +33,11 @@ async def default_service_runner(cmd: list[str]) -> tuple[int, str, str]:
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             proc.communicate(),
-            timeout=DEFAULT_COMMAND_TIMEOUT,
+            timeout=timeout,
         )
     except TimeoutError as exc:
-        proc.kill()
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
         await proc.wait()
         raise ServiceCommandError(f"Timeout ejecutando {' '.join(cmd)}") from exc
 

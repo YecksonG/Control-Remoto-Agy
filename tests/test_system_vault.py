@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,10 +12,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import SESSION_COOKIE_NAME, create_session_token, hash_pin
+from app.files import downloader as downloader_mod
 from app.files.downloader import FileDownloader
 from app.files.vault_browser import VaultBrowser
 from app.main import app
-from app.system.services import ServiceManager
+from app.system.services import (
+    ServiceCommandError,
+    ServiceManager,
+    default_service_runner,
+)
 from app.system.telemetry import TelemetryPaths
 
 
@@ -427,3 +433,86 @@ def test_files_list_and_download_denylist_traversal_and_zip(
         archived = set(zf.namelist())
         assert archived == {"informe.txt", "sub/datos.csv"}
         assert zf.read("informe.txt") == b"Contenido del informe"
+
+
+def test_vault_symlink_to_sensitive_or_hidden_note_is_blocked(
+    isolated_env: dict[str, object],
+) -> None:
+    vault_dir = isolated_env["vault_dir"]
+    assert isinstance(vault_dir, Path)
+
+    (vault_dir / "Credenciales-AWS.md").write_text("AKIA_SECRET_KEY", encoding="utf-8")
+    (vault_dir / ".obsidian").mkdir()
+    (vault_dir / ".obsidian" / "workspace.md").write_text("hidden_data", encoding="utf-8")
+    (vault_dir / "nota-normal.md").write_text("contenido publico", encoding="utf-8")
+
+    # Symlinks with innocent names pointing to sensitive/hidden notes inside vault
+    (vault_dir / "innocent.md").symlink_to(vault_dir / "Credenciales-AWS.md")
+    (vault_dir / "hidden-link.md").symlink_to(vault_dir / ".obsidian" / "workspace.md")
+
+    client = _auth_client(str(isolated_env["token"]))
+
+    search_all = client.get("/api/vault/search")
+    assert search_all.status_code == 200
+    assert [r["path"] for r in search_all.json()["results"]] == ["nota-normal.md"]
+
+    search_secret = client.get("/api/vault/search", params={"q": "AKIA_SECRET_KEY"})
+    assert search_secret.status_code == 200
+    assert search_secret.json()["results"] == []
+
+    assert client.get("/api/vault/read", params={"path": "innocent.md"}).status_code == 403
+    assert (
+        client.get("/api/vault/read", params={"path": "hidden-link.md"}).status_code == 403
+    )
+
+
+def test_download_rejects_root_dir_and_denylisted_symlink_and_spills_zip(
+    isolated_env: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files_root = isolated_env["files_root"]
+    assert isinstance(files_root, Path)
+
+    docs = files_root / "Docs"
+    docs.mkdir()
+    big_text = "linea de prueba 0123456789\n" * 100
+    (docs / "grande.txt").write_text(big_text, encoding="utf-8")
+    # Symlink named .env pointing to a safe file must still be hidden/blocked
+    (docs / "secret.env").symlink_to(docs / "grande.txt")
+
+    client = _auth_client(str(isolated_env["token"]))
+
+    # Downloading files_root itself (".") must be rejected
+    assert client.get("/api/files/download", params={"path": "."}).status_code == 400
+
+    # List & download must omit denylisted symlink name even if target is safe
+    listed = client.get("/api/files/list", params={"path": "Docs"}).json()["entries"]
+    assert [e["name"] for e in listed] == ["grande.txt"]
+    assert (
+        client.get("/api/files/download", params={"path": "Docs/secret.env"}).status_code
+        == 403
+    )
+
+    # Force SpooledTemporaryFile to spill to disk (max_size=128 bytes)
+    monkeypatch.setattr(downloader_mod, "ZIP_SPOOL_MAX_BYTES", 128)
+    zip_resp = client.get("/api/files/download", params={"path": "Docs"})
+    assert zip_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
+        assert zf.namelist() == ["grande.txt"]
+        assert zf.read("grande.txt").decode("utf-8") == big_text
+
+
+@pytest.mark.anyio
+async def test_default_service_runner_exec_and_timeout() -> None:
+    rc, stdout, stderr = await default_service_runner(
+        [sys.executable, "-c", "print('active')"]
+    )
+    assert rc == 0
+    assert stdout == "active"
+    assert stderr == ""
+
+    with pytest.raises(ServiceCommandError, match="Timeout"):
+        await default_service_runner(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.05,
+        )
