@@ -25,6 +25,7 @@ from app.auth import (
     verify_pin,
 )
 from app.config import get_settings
+from app.invoices.router import router as invoices_router
 from app.runner.job_manager import JobManager
 from app.runner.router import create_default_job_manager
 from app.runner.router import router as runner_router
@@ -47,6 +48,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Mewtwo Control Remoto V2", lifespan=lifespan)
 app.include_router(runner_router)
 app.include_router(system_router)
+app.include_router(invoices_router)
 
 
 class LoginRequest(BaseModel):
