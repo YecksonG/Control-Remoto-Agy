@@ -85,6 +85,7 @@ def test_app_css_contains_portfolio_yeckson_palette_and_mobile_rules() -> None:
         "--success: #10b981",
         "safe-area-inset-bottom",
         "min-height: 44px",
+        "min-width: 0",
     ):
         assert token in css
 

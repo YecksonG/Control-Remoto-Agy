@@ -12,9 +12,12 @@
     if (typeof url !== "string") return false;
     try {
       const parsed = new URL(url, window.location.origin);
-      return parsed.pathname.startsWith("/api/invoices/");
+      return (
+        parsed.pathname === "/api/invoices" ||
+        parsed.pathname.startsWith("/api/invoices/")
+      );
     } catch (_) {
-      return url.startsWith("/api/invoices/");
+      return url === "/api/invoices" || url.startsWith("/api/invoices/");
     }
   }
 

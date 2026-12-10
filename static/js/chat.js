@@ -325,11 +325,51 @@
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = async (closeEvent) => {
       activeWs = null;
       if (isTerminal || !activeJobId) {
         setGeneratingUI(false);
         return;
+      }
+
+      if (closeEvent && closeEvent.code === 1008) {
+        showCardError(
+          activeCardState,
+          "Conexión WebSocket rechazada o job no encontrado."
+        );
+        activeJobId = null;
+        setGeneratingUI(false);
+        setWsBadge("error", "Desconectado");
+        return;
+      }
+
+      if (closeEvent && closeEvent.code === 1000) {
+        try {
+          const res = await window.MewtwoAPI.apiFetch(
+            "/api/jobs/" + encodeURIComponent(activeJobId),
+            { method: "GET" }
+          );
+          if (res.status === 404) {
+            finishActiveJob("error");
+            return;
+          }
+          if (res.ok) {
+            const job = await res.json();
+            if (
+              job.status === "completed" ||
+              job.status === "error" ||
+              job.status === "cancelled"
+            ) {
+              if (job.error) {
+                showCardError(activeCardState, String(job.error));
+              }
+              finishActiveJob(job.status);
+              return;
+            }
+          }
+        } catch (_) {
+          // Fall through to bounded reconnect
+        }
       }
 
       if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
@@ -356,11 +396,20 @@
 
   async function loadProjects() {
     if (!selectProject) return;
+    const previousValue = selectProject.value;
     try {
       const res = await window.MewtwoAPI.apiFetch("/api/projects", {
         method: "GET",
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (
+          selectProject.options.length === 1 &&
+          selectProject.options[0].textContent === "Cargando proyectos..."
+        ) {
+          selectProject.options[0].textContent = ".";
+        }
+        return;
+      }
       const data = await res.json();
       const projects = Array.isArray(data.projects) ? data.projects : [];
 
@@ -379,8 +428,20 @@
         opt.textContent = String(proj.name || proj.path || ".");
         selectProject.appendChild(opt);
       }
+
+      if (
+        previousValue &&
+        Array.from(selectProject.options).some((o) => o.value === previousValue)
+      ) {
+        selectProject.value = previousValue;
+      }
     } catch (_) {
-      // Keep existing fallback option
+      if (
+        selectProject.options.length === 1 &&
+        selectProject.options[0].textContent === "Cargando proyectos..."
+      ) {
+        selectProject.options[0].textContent = ".";
+      }
     }
   }
 
@@ -483,11 +544,40 @@
           "/api/jobs/" + encodeURIComponent(jobIdToCancel) + "/cancel",
           { method: "POST" }
         );
-        if (res.ok && !activeWs) {
+        if (res.status === 404) {
           finishActiveJob("cancelled");
+          return;
+        }
+        if (res.ok) {
+          let cancelStatus = "cancelled";
+          try {
+            const job = await res.json();
+            if (job && typeof job.status === "string") {
+              cancelStatus = job.status;
+            }
+          } catch (_) {
+            // Ignore JSON parse errors
+          }
+          if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
+            if (activeWs) {
+              try {
+                activeWs.onclose = null;
+                activeWs.onerror = null;
+                activeWs.close();
+              } catch (_) {
+                // Ignore
+              }
+              activeWs = null;
+            }
+            finishActiveJob(cancelStatus);
+          }
+        } else if (activeJobId === jobIdToCancel) {
+          btnStop.disabled = false;
         }
       } catch (_) {
-        // WS close handler will recover UI state
+        if (activeJobId === jobIdToCancel && !activeWs) {
+          btnStop.disabled = false;
+        }
       }
     });
   }
