@@ -3,13 +3,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
+import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from app.auth import SESSION_COOKIE_NAME, create_session_token, hash_pin
 from app.files import downloader as downloader_mod
@@ -589,3 +592,132 @@ def test_non_dotted_env_files_blocked_in_list_and_download(
     assert zip_resp.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
         assert zf.namelist() == ["environment.txt"]
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _recv_until(ws: object, substring: str, max_reads: int = 100) -> str:
+    buf = ""
+    for _ in range(max_reads):
+        chunk = ws.receive_text()  # type: ignore[attr-defined]
+        buf += chunk
+        if substring in buf:
+            return buf
+    raise AssertionError(f"Timed out waiting for {substring!r} in PTY output: {buf!r}")
+
+
+def _recv_until_regex(ws: object, pattern: str, max_reads: int = 100) -> re.Match[str]:
+    buf = ""
+    for _ in range(max_reads):
+        chunk = ws.receive_text()  # type: ignore[attr-defined]
+        buf += chunk
+        match = re.search(pattern, buf)
+        if match is not None:
+            return match
+    raise AssertionError(
+        f"Timed out waiting for regex {pattern!r} in PTY output: {buf!r}"
+    )
+
+
+def test_ws_terminal_requires_valid_cookie(isolated_env: dict[str, object]) -> None:
+    token = str(isolated_env["token"])
+    client = TestClient(app, base_url="https://testserver")
+
+    # Missing cookie -> rejected (1008)
+    with pytest.raises(WebSocketDisconnect) as exc_missing, client.websocket_connect(
+        "/ws/terminal"
+    ):
+        pass
+    assert exc_missing.value.code == 1008
+
+    # Query-string token ONLY (no cookie) -> rejected (1008)
+    with pytest.raises(WebSocketDisconnect) as exc_qs, client.websocket_connect(
+        f"/ws/terminal?token={token}"
+    ):
+        pass
+    assert exc_qs.value.code == 1008
+
+    # Invalid cookie -> rejected (1008)
+    client.cookies.set(SESSION_COOKIE_NAME, "bad.token")
+    with pytest.raises(WebSocketDisconnect) as exc_bad, client.websocket_connect(
+        "/ws/terminal"
+    ):
+        pass
+    assert exc_bad.value.code == 1008
+
+
+def test_ws_terminal_interactive_io_resize_ping_and_cleanup(
+    isolated_env: dict[str, object],
+) -> None:
+    client = _auth_client(str(isolated_env["token"]))
+    shell_pid: int | None = None
+
+    with client.websocket_connect("/ws/terminal") as ws:
+        # 1. Ping -> Pong
+        ws.send_json({"type": "ping"})
+        pong_buf = _recv_until(ws, '"pong"')
+        assert '"type":"pong"' in pong_buf or '"type": "pong"' in pong_buf
+
+        # 2. Interactive command I/O via JSON input (split literal so PTY echo doesn't match)
+        ws.send_json({"type": "input", "data": 'echo "hello""_pty"\n'})
+        out = _recv_until(ws, "hello_pty")
+        assert "hello_pty" in out
+
+        # 3. Fallback raw text input
+        ws.send_text('echo "raw_pty""_ok"\n')
+        out_raw = _recv_until(ws, "raw_pty_ok")
+        assert "raw_pty_ok" in out_raw
+
+        # 4. Resize event updates TIOCSWINSZ (verified with stty size)
+        ws.send_json({"type": "resize", "cols": 120, "rows": 40})
+        ws.send_json({"type": "input", "data": "stty size\n"})
+        size_out = _recv_until(ws, "40 120")
+        assert "40 120" in size_out
+
+        # 5. Out-of-range resize is clamped to [1, 500]
+        ws.send_json({"type": "resize", "cols": 999, "rows": 0})
+        ws.send_json({"type": "input", "data": "stty size\n"})
+        clamped_out = _recv_until(ws, "1 500")
+        assert "1 500" in clamped_out
+
+        # 6. Capture shell PID to verify zero orphan processes after disconnect
+        ws.send_json({"type": "input", "data": "echo SHELL_PID=$$\n"})
+        pid_match = _recv_until_regex(ws, r"SHELL_PID=(\d+)")
+        shell_pid = int(pid_match.group(1))
+        assert _is_pid_alive(shell_pid)
+
+    assert shell_pid is not None
+    # Give a brief grace window if kernel/event-loop cleanup is still finishing
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(shell_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _is_pid_alive(shell_pid)
+
+
+def test_ws_terminal_shell_exit_closes_websocket_cleanly(
+    isolated_env: dict[str, object],
+) -> None:
+    client = _auth_client(str(isolated_env["token"]))
+    with client.websocket_connect("/ws/terminal") as ws:
+        ws.send_json({"type": "input", "data": "echo SHELL_PID=$$\n"})
+        pid_match = _recv_until_regex(ws, r"SHELL_PID=(\d+)")
+        shell_pid = int(pid_match.group(1))
+
+        ws.send_json({"type": "input", "data": "exit 0\n"})
+        # Drain until server closes the WebSocket
+        with pytest.raises(WebSocketDisconnect):
+            for _ in range(100):
+                ws.receive_text()
+
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(shell_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _is_pid_alive(shell_pid)

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, status
 from fastapi.responses import StreamingResponse
 
-from app.auth import require_auth
+from app.auth import require_auth, require_ws_auth
 from app.files.downloader import FileDownloader
 from app.files.vault_browser import VaultBrowser
+from app.system.pty_terminal import run_pty_websocket
 from app.system.services import ServiceCommandError, ServiceManager
 from app.system.telemetry import TelemetryPaths, collect_telemetry
 
@@ -192,3 +193,12 @@ async def download_file_or_dir(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
+
+
+@router.websocket("/ws/terminal")
+async def ws_terminal(
+    websocket: WebSocket,
+    _user: Annotated[str, Depends(require_ws_auth)],
+) -> None:
+    """Interactive PTY WebSocket terminal protected by session cookie."""
+    await run_pty_websocket(websocket)
