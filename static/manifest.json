@@ -1,0 +1,19 @@
+{
+  "name": "Mewtwo Control Remoto",
+  "short_name": "Mewtwo",
+  "description": "Interfaz móvil-first para Agy streaming, Vault, OCR y Terminal",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#08090a",
+  "theme_color": "#08090a",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
