@@ -674,6 +674,9 @@ body {
 .login-overlay {
   position: fixed;
   inset: 0;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
   z-index: 1200;
   display: flex;
   align-items: center;
