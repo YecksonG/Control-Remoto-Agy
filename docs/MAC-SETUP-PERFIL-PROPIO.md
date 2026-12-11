@@ -1,52 +1,36 @@
-# Guía Completa: Configurar tu Perfil Propio en Mac para Mewtwo iOS
+# Runbook para Antigravity (Perfil Propio en Mac): Entorno + Mewtwo iOS
 
-Esta guía deja todo listo en **tu propio usuario de macOS** (sin tocar el perfil de tu hermano).
+Ejecuta estos pasos en el **perfil propio de macOS** del usuario (sin tocar el perfil de su hermano).
 
-> **Nota sobre Xcode:** Si Xcode ya está instalado en `/Applications/Xcode.app`, ya está disponible para todos los usuarios de la Mac; no hace falta descargarlo de nuevo.
+> **Notas:**
+> - Si `/Applications/Xcode.app` ya existe en la Mac, ya está disponible para este perfil.
+> - No se requiere `ObsidianVault` en la Mac para compilar la app (el backend y el Vault corren en la PC Linux en `https://dell.tail30b08d.ts.net`).
 
 ---
 
-## 1. Abrir Terminal en tu perfil de Mac y preparar Homebrew
+## 1. Verificar e instalar Homebrew, Python, Node.js y CocoaPods
 
-1. Verifica si `brew` ya responde:
+1. **Homebrew** (si `which brew` falla):
    ```bash
-   which brew || /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
-2. Si acabas de instalar Homebrew, agrega `brew` a tu `~/.zprofile` (Apple Silicon):
-   ```bash
+   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
    echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
    eval "$(/opt/homebrew/bin/brew shellenv)"
    ```
 
----
-
-## 2. Instalar Python, Node.js y CocoaPods
-
-```bash
-brew install python node cocoapods
-```
-
-Verifica Xcode en tu perfil:
-```bash
-sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-sudo xcodebuild -license accept
-```
-*(Si `xcode-select` dice que no existe `/Applications/Xcode.app`, instálalo desde la Mac App Store con tu Apple ID).*
-
----
-
-## 3. Instalar Antigravity (`agy`) e iniciar sesión
-
-1. Instala Antigravity según tu método habitual en macOS (o copia/instala la app/CLI en tu perfil).
-2. Inicia sesión en tu terminal con:
+2. **Python, Node.js y CocoaPods**:
    ```bash
-   agy auth login
+   brew install python node cocoapods
    ```
-   *(O abre Antigravity en tu perfil e inicia sesión con tu cuenta).*
+
+3. **Xcode CLI y licencia**:
+   ```bash
+   sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+   sudo xcodebuild -license accept
+   ```
 
 ---
 
-## 4. Clonar el proyecto y compilar Mewtwo para iOS
+## 2. Clonar el proyecto y preparar Capacitor iOS
 
 ```bash
 git clone https://github.com/YecksonG/Control-Remoto-Agy.git
@@ -57,28 +41,28 @@ npx cap add ios
 npx cap sync ios
 ```
 
-### Poner el icono de Mewtwo en iOS
+### Configurar icono de Mewtwo en iOS
 ```bash
 sips -z 1024 1024 static/mewtwo-icon.jpg --out ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png
 ```
-*(Asegúrate en Xcode o en `Contents.json` que `AppIcon` apunte a `AppIcon-512@2x.png`).*
+*(Verificar que `Contents.json` de `AppIcon.appiconset` apunte a `AppIcon-512@2x.png`).*
 
 ---
 
-## 5. Instalar en tu iPhone (Xcode o SideStore)
+## 3. Compilar e instalar en iPhone
 
 ### Opción A: Directo con Xcode
 ```bash
 npx cap open ios
 ```
-- En Xcode: **Signing & Capabilities** → selecciona tu **Apple ID** en *Team* (ahora usará tu propio llavero de tu perfil de Mac, sin pedir la clave de tu hermano).
-- Conecta el iPhone desbloqueado (con *Developer Mode* activo) y presiona **Run (`⌘R`)**.
+- En Xcode: **Signing & Capabilities** → seleccionar el **Apple ID** del usuario en *Team*.
+- Conectar el iPhone desbloqueado (con *Developer Mode* activo) y presionar **Run (`⌘R`)**.
 
-### Opción B: Exportar `.ipa` para SideStore (para no depender del cable cada 7 días)
+### Opción B: Exportar `Mewtwo.ipa` para SideStore (renovación automática sin cable)
 ```bash
 cd ios/App
 xcodebuild -project App.xcodeproj -scheme App -configuration Debug -sdk iphoneos -derivedDataPath build
 mkdir -p Payload && cp -r build/Build/Products/Debug-iphoneos/App.app Payload/
 zip -r Mewtwo.ipa Payload
 ```
-Pasa `Mewtwo.ipa` al iPhone e impórtalo en **SideStore** (`https://sidestore.io`).
+Pasar `Mewtwo.ipa` al iPhone e importarlo en **SideStore** (`https://sidestore.io`).
